@@ -1185,7 +1185,21 @@ static bool parse_output_config_effort(const char **p, ds4_think_mode *effort) {
     return true;
 }
 
+/* --model-id: an operator-chosen id that replaces the engine's default id in
+ * /v1/models and in responses. The <id>-chat and <id>-reasoner variants keep
+ * the built-in thinking semantics. NULL keeps the built-in ids. */
+static const char *server_model_id_override;
+
+static bool model_is_override_variant(const char *model, const char *suffix) {
+    if (!model || !server_model_id_override) return false;
+    size_t n = strlen(server_model_id_override);
+    return !strncmp(model, server_model_id_override, n) && !strcmp(model + n, suffix);
+}
+
 static bool model_alias_disables_thinking(const char *model) {
+    if (model_is_override_variant(model, "-chat") ||
+        model_is_override_variant(model, "-no-think") ||
+        model_is_override_variant(model, "-nothink")) return true;
     return model &&
            (!strcmp(model, "deepseek-chat") ||
             !strcmp(model, "qwen3.8-flash-next-chat") ||
@@ -1203,6 +1217,7 @@ static bool model_alias_disables_thinking(const char *model) {
 }
 
 static bool model_alias_enables_thinking(const char *model) {
+    if (model_is_override_variant(model, "-reasoner")) return true;
     return model &&
            (!strcmp(model, "deepseek-reasoner") ||
             !strcmp(model, "qwen3.8-flash-next-reasoner") ||
@@ -1221,6 +1236,7 @@ static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
 }
 
 static const char *server_model_id_from_engine(ds4_engine *engine) {
+    if (server_model_id_override) return server_model_id_override;
     if (ds4_engine_is_deepseek41(engine)) return "deepseek-v4.1-flash";
     if (ds4_engine_is_qwen4(engine)) return "qwen3.8-flash-next";
     if (ds4_engine_is_glm53(engine)) return "glm-5.3-flash";
@@ -1230,6 +1246,8 @@ static const char *server_model_id_from_engine(ds4_engine *engine) {
 }
 
 static bool server_model_alias_known(const char *id) {
+    if (model_is_override_variant(id, "") || model_is_override_variant(id, "-chat") ||
+        model_is_override_variant(id, "-reasoner")) return true;
     return id &&
            (!strcmp(id, "deepseek-v4-flash") ||
             !strcmp(id, "deepseek-v4.1-flash") ||
@@ -15352,15 +15370,15 @@ static bool send_model(server *s, int fd, const char *id) {
 static bool send_models(server *s, int fd) {
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
-    if (ds4_engine_is_deepseek41(s->engine)) {
+    if (ds4_engine_is_deepseek41(s->engine) && !server_model_id_override) {
         append_model_json(&b, s, server_model_id_from_engine(s->engine));
-    } else if (ds4_engine_is_qwen4(s->engine)) {
+    } else if (ds4_engine_is_qwen4(s->engine) && !server_model_id_override) {
         append_model_json(&b, s, "qwen3.8-flash-next");
         buf_putc(&b, ',');
         append_model_json(&b, s, "qwen3.8-flash-next-chat");
         buf_putc(&b, ',');
         append_model_json(&b, s, "qwen3.8-flash-next-reasoner");
-    } else if (ds4_engine_is_glm_dsa(s->engine)) {
+    } else if (ds4_engine_is_glm_dsa(s->engine) || server_model_id_override) {
         const char *base = server_model_id_from_engine(s->engine);
         char variant[64];
         append_model_json(&b, s, base);
@@ -15955,6 +15973,13 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.power_percent = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
             if (c.engine.power_percent < 1 || c.engine.power_percent > 100) {
                 server_log(DS4_LOG_DEFAULT, "ds4-server: --power must be between 1 and 100");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--model-id")) {
+            server_model_id_override = need_arg(&i, argc, argv, arg);
+            size_t n = strlen(server_model_id_override);
+            if (n == 0 || n > 48) {
+                server_log(DS4_LOG_DEFAULT, "ds4-server: --model-id must be 1 to 48 characters");
                 exit(2);
             }
         } else if (!strcmp(arg, "--dir-steering-file")) {
@@ -18429,6 +18454,15 @@ static void test_model_alias_thinking_controls(void) {
     TEST_ASSERT(model_alias_disables_thinking("glm-5.3-flash-chat"));
     TEST_ASSERT(model_alias_disables_thinking("zai/glm-5.3-flash-chat"));
     TEST_ASSERT(model_alias_enables_thinking("glm-5.3-flash-reasoner"));
+    server_model_id_override = "qwen3.8-flash-next-ab";
+    TEST_ASSERT(server_model_alias_known("qwen3.8-flash-next-ab"));
+    TEST_ASSERT(server_model_alias_known("qwen3.8-flash-next-ab-reasoner"));
+    TEST_ASSERT(!server_model_alias_known("qwen3.8-flash-next-abx"));
+    TEST_ASSERT(model_alias_disables_thinking("qwen3.8-flash-next-ab-chat"));
+    TEST_ASSERT(model_alias_enables_thinking("qwen3.8-flash-next-ab-reasoner"));
+    TEST_ASSERT(!model_alias_disables_thinking("qwen3.8-flash-next-ab"));
+    TEST_ASSERT(!strcmp(server_model_id_from_engine(NULL), "qwen3.8-flash-next-ab"));
+    server_model_id_override = NULL;
     TEST_ASSERT(model_alias_enables_thinking("zai/glm-5.3-flash-reasoner"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash-chat"));
