@@ -54,6 +54,9 @@ for tool in git gh buildctl; do
     command -v "$tool" >/dev/null || die "$tool is not on PATH"
 done
 [ -n "${BUILDKIT_HOST:-}" ] || die "BUILDKIT_HOST is not set"
+# An unreachable builder is not a failed release: stop before the merge,
+# so the failure path does not file an issue about it.
+buildctl debug workers >/dev/null 2>&1 || die "buildkitd at $BUILDKIT_HOST does not answer"
 
 root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 # HTTPS pushes use the gh login, without a change to the user's git config.
