@@ -528,9 +528,27 @@ Done:
   compiled by the check.
 - RT passed on the GPU on 2026-11-30 at fba6a84. See "Tests".
 
+- Phase 2, policy core (d7d2f23, 8c773eb, 1ea5118): `ds4_kvchunk.c/.h`
+  hold the index, the live chains and every decision, with no IO. Its
+  header lists the invariants. `tests/test_kvchunk_core.c` holds tests
+  8 and 9, and `make test-rocm` runs it. 18 of 19 code mutations make
+  it fail, and the last one changes no behaviour.
+
 Next:
 
-1. Phase 2, the store.
+1. Phase 2, file layer: the scan, chunk and head files, chain load,
+   touch and reclaim on disk, with a test on a temporary directory.
+2. Phase 2, server wiring, then an independent test pass.
+
+Found in the policy core, not in the rules above:
+
+1. A save that finds its hash on disk keeps the old file. It can then
+   lose a text key that the new save wanted. A later save supplies it.
+2. Plan, touch and commit of one store must not interleave between
+   slots. The server holds one lock around them.
+3. When a chunk is written again below children that are still on
+   disk, it gets the newest child's time, not the clock. This keeps
+   rule 6 after the clock steps back.
 
 Decisions in phase 1 (see "Phase 1" for the format):
 
