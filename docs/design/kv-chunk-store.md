@@ -420,3 +420,33 @@ patch (`kilogram/metrics`) goes on top of it: the store keeps
    load and all head triggers.
 
 Other families come later, one engine change each.
+
+## Status
+
+Done:
+
+- Phase 0 (5723324): `tests/test_qwen_state_split.c` runs tests 5 to 7.
+  `make test-qwen-state-split` builds it on ROCm and runs its
+  self-check. With `QWEN_STATE_SPLIT_MODEL` and `QWEN_STATE_SPLIT_OUT`
+  set, it also runs the model tests. The CPU build and the self-check
+  pass. The GPU run has not been done yet.
+
+Next:
+
+1. Run the driver on the ROCm host. Record the T5 verdict and the T6
+   and T7 sizes of difference here.
+2. Then phase 1.
+
+Findings from the driver work:
+
+1. `ds4_session_sync` counts prefill chunks from the start of each
+   call, not from position 0. A sync that reuses a cached prefix at P
+   makes boundaries at P + k * chunk. So the rule "a cut falls on a
+   chunk boundary that exists today" depends on where the sync started.
+   T7 measures whether this matters (P1 vs P2).
+2. Today's payload stores the MTP rows, and a load restores them.
+   Prefill does not write them, so a payload after a prefill has 0 MTP
+   rows. After a decode it has about as many as the token rows. Rows
+   below the first decode position were never written (open point 4).
+3. The mrope delta is a head field, but it stays 0 for text. It does not
+   change between two text states.
