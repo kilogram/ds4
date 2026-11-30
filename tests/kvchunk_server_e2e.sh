@@ -17,7 +17,8 @@ which must be an empty directory, and runs six scenarios against it:
   3  A continues: a hit at A's end with a head; few tokens replayed
   4  a fork from A's first turn: a hit at the shared prefix
   5  a clean stop and a restart on DIR, then A continues: a hit after the scan
-  6  a truncated middle chunk, a restart, A again: a hit at an ancestor, no crash
+  6  a truncated middle chunk, a restart, A again: the scan drops the chunk, a
+     hit at an ancestor, no crash, and the prefill writes the chunk again
 
 It prints a pass/fail table and exits 1 when a scenario fails.  Prompts are
 synthetic.  Sampling is greedy with few tokens.  Logs and responses stay in a
@@ -355,19 +356,27 @@ else
             t_start=${start_of[$mid]}
             f="$dir/$mid.kvc"
             size=$(stat -c %s "$f")
+            n_files=${#start_of[@]}
             truncate -s $((size / 2)) "$f"
             if start_server "$work/run3.log"; then
+                store_line=$(lines_with "kv chunk store dir=")
+                entries=$(field "$store_line" entries)
+                drop_l=$(lines_with "deleted $mid.kvc")
                 chat a3-again "$a3"
                 load_line
+                expect "truncated file dropped" test -n "$drop_l"
+                expect "scan: one entry fewer" test "${entries:--1}" -eq $((n_files - 1))
                 expect "http 200" test "$http" = 200
                 expect "load hit" test "$st" = hit
                 expect "hit at an ancestor" test "$n_tok" -le "$t_start"
-                expect "truncated file gone" test ! -e "$f"
                 expect "server alive" alive
                 stop_server
                 rc=$?
                 expect "stop rc 0" test "$rc" -eq 0
-                record "6 truncated middle chunk" "chain=$m cut=[$t_start,${end_of[$mid]}) n_tokens=$n_tok head_end=$head_end"
+                # The prefill from the ancestor cuts at the same positions, so
+                # it writes the same chunk again under the same name.
+                expect "file written again" test "$(stat -c %s "$f")" -eq "$size"
+                record "6 truncated middle chunk" "chain=$m cut=[$t_start,${end_of[$mid]}) files=$n_files entries=${entries:-?} n_tokens=$n_tok head_end=$head_end"
             else
                 ok=0 why="restart failed"
                 record "6 truncated middle chunk" "chain=$m cut=[$t_start,${end_of[$mid]})"
