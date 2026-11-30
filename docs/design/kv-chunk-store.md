@@ -563,10 +563,28 @@ Done:
   A 2,048-token chunk save took 7 ms, and 18 ms with a head (page
   cache, scratch directory).
 
+- Independent test pass (71ae84d, 61494cc, c392cf2): a randomized
+  model test of the file layer with its own parser and hash chain,
+  hostile-index and broken-rule-6 tests of the core, and exhaustive
+  tests of the server's key helpers. It found no violation of a rule
+  or of a stated guarantee.
+
+Known limits from the test pass (accepted, not fixed):
+
+1. After the clock steps back, a new save has the oldest mtime, so the
+   reclaim takes it first. Rule 6 still holds. A test shows this with
+   `KVCHUNK_KNOWN_DEFECTS=1`.
+2. A save that fails for lack of chunk room can still delete heads,
+   also a head of a live chain. A head is always losable (rule 7).
+3. A file of another format version under a planned name counts twice
+   against the budget until the save replaces it.
+4. Lookup ranks equal text lengths by last use. Chains with the same
+   text and different hidden tokens tie.
+
 Next:
 
 1. (done, see above)
-2. An independent test pass over the core, the file layer and the
+2. (done) An independent test pass over the core, the file layer and the
    wiring.
 3. `docs/SERVER.md` does not describe `--kv-chunk-store` yet.
 4. Prod sets `--kv-cache-continued-interval-tokens 0`, so the chunk store
