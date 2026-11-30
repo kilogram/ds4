@@ -533,12 +533,44 @@ Done:
   header lists the invariants. `tests/test_kvchunk_core.c` holds tests
   8 and 9, and `make test-rocm` runs it. 18 of 19 code mutations make
   it fail, and the last one changes no behaviour.
+- Phase 2, file layer (fd998ce, a06d288): `ds4_kvchunk_store.c/.h`
+  scan, save, load, touch and reclaim on disk. The header holds the
+  layout and the guarantees S1-S8. `tests/test_kvchunk_store.c` uses a
+  fake engine, and `make test-rocm` runs it. All 16 store mutations
+  make it fail. `kilogram/check` passes.
 
 Next:
 
-1. Phase 2, file layer: the scan, chunk and head files, chain load,
-   touch and reclaim on disk, with a test on a temporary directory.
-2. Phase 2, server wiring, then an independent test pass.
+1. Phase 2, server wiring in `ds4_server.c`: bind the engine table, map
+   the triggers, pass every slot's chain as live.
+2. An independent test pass over the core and the file layer.
+
+Decisions in the file layer:
+
+1. The chunk header has no payload ABI field. The root (the state
+   identity) covers the ABI.
+2. A cursor is the position as 4 bytes, then 12 zero bytes (Qwen).
+3. `want_head` decides every head. At an existing checkpoint the save
+   writes only the head.
+4. A new chunk needs the engine cursor at or past its end. A head needs
+   the cursor at its end.
+5. An engine failure during a load deletes no file and ends the load
+   as FAILED. A file the store's checks reject is deleted, and the load
+   tries the next match.
+6. A failed touch during a load is logged, and the load stands.
+7. A failed delete is logged. The entry still leaves the index, so the
+   budget counts too few bytes until the next scan.
+8. The caller passes `now`. Each call rounds it down to a minute.
+9. A root change needs a close and an open with the new root.
+
+Found in the file layer:
+
+1. `ds4_kvstore_set_metrics_fn` is not on `kilogram/kvcache`. Only
+   `kilogram/metrics` has it. "Phases" assumes the store keeps it.
+2. The core accepts mixed roots in one index. The store uses one root
+   per directory, as decision 4 of phase 1 says.
+3. Deferred: load the head only when the live session shares the
+   prefix (step 5 of "Life of a request").
 
 Found in the policy core, not in the rules above:
 
