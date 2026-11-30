@@ -556,9 +556,16 @@ Done:
   covers `kvchunk_system_end_pos`, and 6 of 6 code mutations make it
   fail. `kilogram/check` passes on d1f38e5.
 
+- Second GPU e2e run, 2026-11-30 at 633d402: 6 of 6 scenarios pass.
+  A continuation loaded 8,857 tokens with a head in 33 ms and replayed
+  20 tokens. A fork hit the shared prefix. A restart hit after the
+  scan. A truncated chunk was dropped, and the load used its ancestor.
+  A 2,048-token chunk save took 7 ms, and 18 ms with a head (page
+  cache, scratch directory).
+
 Next:
 
-1. Run the e2e script again on a GPU that does not serve production.
+1. (done, see above)
 2. An independent test pass over the core, the file layer and the
    wiring.
 3. `docs/SERVER.md` does not describe `--kv-chunk-store` yet.
