@@ -905,27 +905,41 @@ static ds4_kvchunk_text_key *text_keys(const ds4_kvchunk_store *st, const char *
 
 typedef enum {
     TRY_OK,
-    TRY_FILE,     /* a file failed; it left the disk and the index */
+    TRY_FILE,     /* a file failed its checks or is gone; it left the disk
+                   * and the index */
+    TRY_OPEN,     /* a file exists but cannot be opened; it stays, and this
+                   * load does not use it again */
     TRY_ENGINE,   /* the engine failed; stop */
 } try_outcome;
 
+/* One file of the store: a chunk, or the head of that chunk. */
+typedef struct {
+    ds4_kvchunk_hash hash;
+    bool head;
+} file_ref;
+
+/* An open error is not a check of the content (S5).  A file that is gone
+ * leaves the index; any other error keeps the file for a later load. */
+static try_outcome open_failed(ds4_kvchunk_store *st, const char *name, int e,
+                               char *err, size_t err_len) {
+    ks_err(err, err_len, "open %s/%s: %s", st->dir, name, strerror(e));
+    return e == ENOENT ? TRY_FILE : TRY_OPEN;
+}
+
 /* Read chunk h: its header must match the index and its ids must give its
  * name.  The ids go to ids[start, end).  With tool, also the tool map. */
-static bool read_chunk(ds4_kvchunk_store *st, const ds4_kvchunk_hash *hash, int *ids,
-                       chunk_hdr *h, uint8_t **tool, char *err, size_t err_len) {
+static try_outcome read_chunk(ds4_kvchunk_store *st, const ds4_kvchunk_hash *hash, int *ids,
+                              chunk_hdr *h, uint8_t **tool, char *err, size_t err_len) {
     char name[NAME_CAP];
     file_name(hash, false, false, name);
     ds4_kvchunk_entry e;
     if (!ds4_kvchunk_get(st->kc, hash, &e) || e.chunk.foreign) {
         ks_err(err, err_len, "%s/%s is not a readable index entry", st->dir, name);
-        return false;
+        return TRY_FILE;
     }
     struct stat sb;
     FILE *fp = open_read(st, name, &sb);
-    if (!fp) {
-        ks_err(err, err_len, "open %s/%s: %s", st->dir, name, strerror(errno));
-        return false;
-    }
+    if (!fp) return open_failed(st, name, errno, err, err_len);
     uint8_t b[CHUNK_HDR];
     size_t n = fread(b, 1, sizeof(b), fp);
     bool ok = chunk_hdr_parse(b, n, h) == HDR_OK && chunk_matches(h, &e.chunk) &&
@@ -957,25 +971,22 @@ static bool read_chunk(ds4_kvchunk_store *st, const ds4_kvchunk_hash *hash, int 
         }
     }
     fclose(fp);
-    return ok;
+    return ok ? TRY_OK : TRY_FILE;
 }
 
 /* Check the head of h against the index and the chunk's end cursor. */
-static bool read_head_header(ds4_kvchunk_store *st, const ds4_kvchunk_hash *hash,
-                             head_hdr *h, char *err, size_t err_len) {
+static try_outcome read_head_header(ds4_kvchunk_store *st, const ds4_kvchunk_hash *hash,
+                                    head_hdr *h, char *err, size_t err_len) {
     char name[NAME_CAP];
     file_name(hash, true, false, name);
     ds4_kvchunk_entry e;
     if (!ds4_kvchunk_get(st->kc, hash, &e) || !e.head.present || e.head.foreign) {
         ks_err(err, err_len, "%s/%s is not a readable head", st->dir, name);
-        return false;
+        return TRY_FILE;
     }
     struct stat sb;
     FILE *fp = open_read(st, name, &sb);
-    if (!fp) {
-        ks_err(err, err_len, "open %s/%s: %s", st->dir, name, strerror(errno));
-        return false;
-    }
+    if (!fp) return open_failed(st, name, errno, err, err_len);
     uint8_t b[HEAD_HDR];
     size_t n = fread(b, 1, sizeof(b), fp);
     fclose(fp);
@@ -983,46 +994,57 @@ static bool read_head_header(ds4_kvchunk_store *st, const ds4_kvchunk_hash *hash
         h->declared != e.head.bytes || (uint64_t)sb.st_size != h->declared) {
         ks_err(err, err_len, "%s/%s: the header or size no longer matches the index",
                st->dir, name);
-        return false;
+        return TRY_FILE;
     }
-    return true;
+    return TRY_OK;
 }
 
-/* Hand the engine one blob of a file at off. */
+/* Hand the engine one blob of a file at off.  NULL: *why is TRY_FILE or
+ * TRY_OPEN, as for open_failed. */
 static FILE *open_at(ds4_kvchunk_store *st, const ds4_kvchunk_hash *hash, bool head,
-                     uint64_t off, char *err, size_t err_len) {
+                     uint64_t off, try_outcome *why, char *err, size_t err_len) {
     char name[NAME_CAP];
     file_name(hash, head, false, name);
     struct stat sb;
     FILE *fp = open_read(st, name, &sb);
     if (fp && seek_to(fp, off)) return fp;
-    ks_err(err, err_len, "open %s/%s: %s", st->dir, name, strerror(errno));
+    int e = errno;
     if (fp) fclose(fp);
+    *why = open_failed(st, name, e, err, err_len);
     return NULL;
+}
+
+/* Act on a failed file: TRY_FILE drops it (and a chunk's head with it), and
+ * TRY_OPEN names it in *unopened. */
+static void file_failed(ds4_kvchunk_store *st, try_outcome r, const ds4_kvchunk_hash *hash,
+                        bool head, file_ref *unopened) {
+    if (r == TRY_FILE && head) drop_head(st, hash);
+    if (r == TRY_FILE && !head) drop_chunk(st, hash);
+    if (r == TRY_OPEN) {
+        unopened->hash = *hash;
+        unopened->head = head;
+    }
 }
 
 /* Pass 1 reads and checks every file of the candidate: ids, tool map, head
  * header.  Pass 2 runs the engine: begin, rows of path[0, n_load), head. */
 static try_outcome try_load(ds4_kvchunk_store *st, void *session,
                             const ds4_kvchunk_candidate *c, int *ids, uint8_t **tool,
-                            uint64_t *tool_len, bool *begun, char *err, size_t err_len) {
+                            uint64_t *tool_len, bool *begun, file_ref *unopened,
+                            char *err, size_t err_len) {
     chunk_hdr *hs = ks_xmalloc(c->n_path * sizeof(*hs));
     try_outcome r = TRY_OK;
     for (size_t i = 0; i < c->n_path && r == TRY_OK; i++) {
         bool last = i + 1 == c->n_path;
-        if (!read_chunk(st, &c->path[i], ids, &hs[i], last ? tool : NULL, err, err_len)) {
-            drop_chunk(st, &c->path[i]);
-            r = TRY_FILE;
-        }
+        r = read_chunk(st, &c->path[i], ids, &hs[i], last ? tool : NULL, err, err_len);
+        file_failed(st, r, &c->path[i], false, unopened);
     }
     head_hdr hh;
     memset(&hh, 0, sizeof(hh));
     if (r == TRY_OK && c->n_load) {
         const ds4_kvchunk_hash *hp = &c->path[c->n_load - 1];
-        if (!read_head_header(st, hp, &hh, err, err_len)) {
-            drop_head(st, hp);
-            r = TRY_FILE;
-        }
+        r = read_head_header(st, hp, &hh, err, err_len);
+        file_failed(st, r, hp, true, unopened);
     }
     if (r == TRY_OK && c->n_load) {
         *begun = true;
@@ -1033,10 +1055,9 @@ static try_outcome try_load(ds4_kvchunk_store *st, void *session,
     for (size_t i = 0; r == TRY_OK && i < c->n_load; i++) {
         const chunk_hdr *h = &hs[i];
         FILE *fp = open_at(st, &c->path[i], false,
-                           CHUNK_HDR + 4ull * (h->c.end - h->c.start), err, err_len);
+                           CHUNK_HDR + 4ull * (h->c.end - h->c.start), &r, err, err_len);
         if (!fp) {
-            drop_chunk(st, &c->path[i]);
-            r = TRY_FILE;
+            file_failed(st, r, &c->path[i], false, unopened);
         } else {
             if (st->eng.load_rows(session, fp, h->c.start, h->c.end, h->rows_bytes,
                                   err, err_len) != 0) {
@@ -1047,10 +1068,9 @@ static try_outcome try_load(ds4_kvchunk_store *st, void *session,
     }
     if (r == TRY_OK && c->n_load) {
         const ds4_kvchunk_hash *hp = &c->path[c->n_load - 1];
-        FILE *fp = open_at(st, hp, true, HEAD_HDR, err, err_len);
+        FILE *fp = open_at(st, hp, true, HEAD_HDR, &r, err, err_len);
         if (!fp) {
-            drop_head(st, hp);
-            r = TRY_FILE;
+            file_failed(st, r, hp, true, unopened);
         } else {
             if (st->eng.load_head(session, fp, hh.head_bytes, ids, c->head_end,
                                   err, err_len) != 0) {
@@ -1068,6 +1088,21 @@ static try_outcome try_load(ds4_kvchunk_store *st, void *session,
     return r;
 }
 
+/* Whether candidate c reads one of the files f[0, n): a chunk on its path,
+ * or the head it loads. */
+static bool uses_any(const ds4_kvchunk_candidate *c, const file_ref *f, size_t n) {
+    for (size_t k = 0; k < n; k++) {
+        if (f[k].head) {
+            if (c->n_load && hash_eq(&f[k].hash, &c->path[c->n_load - 1])) return true;
+            continue;
+        }
+        for (size_t i = 0; i < c->n_path; i++) {
+            if (hash_eq(&f[k].hash, &c->path[i])) return true;
+        }
+    }
+    return false;
+}
+
 ds4_kvchunk_store_load_status ds4_kvchunk_store_load(ds4_kvchunk_store *st,
                                                      void *session,
                                                      ds4_kvchunk_chain *chain,
@@ -1083,26 +1118,37 @@ ds4_kvchunk_store_load_status ds4_kvchunk_store_load(ds4_kvchunk_store *st,
     bool begun = false;
     ds4_kvchunk_store_load_status result = DS4_KVCHUNK_STORE_MISS;
     char hx[HEX_LEN + 1];
-    /* Each failed file leaves the index, so a new lookup gives the next
-     * match without it, and the loop ends. */
+    file_ref *skip = NULL;
+    size_t n_skip = 0;
+    /* Each failed file leaves the index or joins the skip list, so a new
+     * lookup gives the next match without it, and the loop ends. */
     for (;;) {
         ds4_kvchunk_candidates cs;
         ds4_kvchunk_lookup(st->kc, keys, n_keys, &cs);
-        if (cs.n == 0) {
+        size_t pick = 0;
+        while (pick < cs.n && uses_any(&cs.c[pick], skip, n_skip)) pick++;
+        if (pick == cs.n) {
             result = begun ? DS4_KVCHUNK_STORE_FAILED : DS4_KVCHUNK_STORE_MISS;
             ds4_kvchunk_candidates_free(&cs);
             break;
         }
-        const ds4_kvchunk_candidate *c = &cs.c[0];
+        const ds4_kvchunk_candidate *c = &cs.c[pick];
         int *ids = ks_xmalloc((size_t)c->match_end * sizeof(*ids));
         uint8_t *tool = NULL;
         uint64_t tool_len = 0;
-        try_outcome r = try_load(st, session, c, ids, &tool, &tool_len, &begun,
+        file_ref unopened;
+        memset(&unopened, 0, sizeof(unopened));
+        try_outcome r = try_load(st, session, c, ids, &tool, &tool_len, &begun, &unopened,
                                  why, sizeof(why));
-        if (r == TRY_FILE) {
-            ks_log(st, DS4_KVCHUNK_STORE_LOG_WARNING, "kvchunk: %s: match %s dropped a file: %s",
-                   st->dir, short_hex(&c->path[c->n_path - 1], hx), why);
-            out->files_dropped++;
+        if (r == TRY_FILE || r == TRY_OPEN) {
+            ks_log(st, DS4_KVCHUNK_STORE_LOG_WARNING, "kvchunk: %s: match %s %s a file: %s",
+                   st->dir, short_hex(&c->path[c->n_path - 1], hx),
+                   r == TRY_FILE ? "dropped" : "skipped", why);
+            if (r == TRY_FILE) out->files_dropped++;
+            if (r == TRY_OPEN) {
+                skip = ks_xrealloc(skip, (n_skip + 1) * sizeof(*skip));
+                skip[n_skip++] = unopened;
+            }
             free(ids);
             ds4_kvchunk_candidates_free(&cs);
             continue;
@@ -1143,6 +1189,7 @@ ds4_kvchunk_store_load_status ds4_kvchunk_store_load(ds4_kvchunk_store *st,
         result = DS4_KVCHUNK_STORE_HIT;
         break;
     }
+    free(skip);
     free(keys);
     ks_err(err, err_len, "%s", why);
     return result;

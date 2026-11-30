@@ -64,10 +64,12 @@
  *     plan's clock before its rename.  So a parent's mtime is never older
  *     than its child's (rule 6).
  * S5  A load uses a chunk only after its header and size match the index
- *     and its ids give its name.  A file that fails these checks or cannot
- *     be opened is deleted and removed from the index; the load then tries
- *     the next match.  An engine failure ends the load and deletes nothing:
- *     the files passed their checks, so the fault is taken as the engine's.
+ *     and its ids give its name.  A file that fails these checks is deleted
+ *     and removed from the index; a file that is gone leaves the index.  A
+ *     file that exists but cannot be opened is kept, and the load skips
+ *     every match that reads it.  The load then tries the next match.  An
+ *     engine failure ends the load and deletes nothing: the files passed
+ *     their checks, so the fault is taken as the engine's.
  * S6  A reclaim runs before each write, against the budgets, and never
  *     deletes a checkpoint of a chain the caller passes as live.
  * S7  Old .kv files are never counted, read, touched or deleted.
@@ -205,8 +207,9 @@ typedef struct {
     uint8_t *tool_map;         /* the matched chunk's tool-call map; NULL
                                 * when it has none */
     size_t tool_map_len;
-    size_t files_dropped;      /* files deleted by this load (S5); set for
-                                * every status */
+    size_t files_dropped;      /* files that failed a check or were gone,
+                                * dropped by this load (S5); set for every
+                                * status.  Skipped files do not count. */
 } ds4_kvchunk_store_load_result;
 
 /* Find the best match for the request text and load it into the session:

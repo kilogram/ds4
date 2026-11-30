@@ -915,6 +915,62 @@ static void test_missing_middle(void) {
     }
 }
 
+/* A chunk or head that exists but cannot be opened (a symlink loop gives
+ * ELOOP) stays on disk and in the index: the load skips each match that
+ * reads it.  Once the file opens again, the next load uses it. */
+static void test_unopenable(void) {
+    for (int head = 0; head < 2; head++) {
+        fixture f;
+        fx_init(&f, BIG, BIG);
+        fx_open(&f);
+        int t[40];
+        seq(t, 40, 10);
+        ds4_kvchunk_hash h20 = th(&f.root, t, 20), h40 = th(&h20, t + 20, 20);
+        fake s = {0};
+        ds4_kvchunk_chain *ch = ds4_kvchunk_chain_new();
+        ds4_kvchunk_store_save_result r;
+        prefill(&s, t, 20);
+        CHECK(save(&f, &s, ch, 20, EVICT, true, NULL, at(0), &r));
+        prefill(&s, t, 40);
+        CHECK(save(&f, &s, ch, 40, EVICT, true, NULL, at(1), &r));
+        ds4_kvchunk_stats before = stats(&f);
+
+        char name[80], p[700], side[710];
+        name_of(&h40, head, name);
+        path_of(&f, name, p);
+        snprintf(side, sizeof(side), "%s.side", p);
+        CHECK(rename(p, side) == 0 && symlink(name, p) == 0);
+        fake s2 = {0};
+        ds4_kvchunk_chain *ch2 = ds4_kvchunk_chain_new();
+        ds4_kvchunk_store_load_result lr;
+        f.warnings = 0;
+        CHECK(load(&f, &s2, ch2, t, 40, at(2), &lr) == HIT);
+        CHECK(lr.files_dropped == 0 && lr.head_end == 20 && lr.n_tokens == 20);
+        CHECK(s2.valid && s2.pos == 20 && f.warnings >= 1);
+        struct stat sb;
+        CHECK(lstat(p, &sb) == 0 && S_ISLNK(sb.st_mode));
+        CHECK(on_disk(&f, &h40, !head));
+        ds4_kvchunk_stats after = stats(&f);
+        CHECK(after.entries == before.entries && after.heads == before.heads);
+        ds4_kvchunk_store_load_result_free(&lr);
+        check_index(&f);
+
+        CHECK(unlink(p) == 0 && rename(side, p) == 0);
+        fake s3 = {0};
+        ds4_kvchunk_chain *ch3 = ds4_kvchunk_chain_new();
+        CHECK(load(&f, &s3, ch3, t, 40, at(3), &lr) == HIT);
+        CHECK(lr.files_dropped == 0 && lr.head_end == 40 && lr.n_tokens == 40);
+        CHECK(s3.valid && s3.pos == 40);
+        ds4_kvchunk_store_load_result_free(&lr);
+        check_index(&f);
+        check_rule6(&f);
+        ds4_kvchunk_chain_free(ch);
+        ds4_kvchunk_chain_free(ch2);
+        ds4_kvchunk_chain_free(ch3);
+        fx_done(&f);
+    }
+}
+
 /* Files of another version count for space, are never candidates, and are
  * the first to go; an orphan head goes at open whatever its version. */
 static void test_foreign(void) {
@@ -1154,6 +1210,7 @@ int main(void) {
     test_short_at_scan();
     test_short_at_load();
     test_missing_middle();
+    test_unopenable();
     test_foreign();
     test_reclaim();
     test_failed_write();
