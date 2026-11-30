@@ -335,6 +335,7 @@ test-rocm:
 	$(MAKE) -B ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test \
 		test-session-state test-tp-linux \
 		tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args tests/test_prompt_prefix \
+		tests/test_kvchunk_core \
 		ds4 ds4-server ds4-bench ds4-agent \
 		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o $(ROCM_MMQ_OBJS) $(ROCM_HALO_OBJS)" \
 		CFLAGS="$(CFLAGS) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD" \
@@ -348,6 +349,7 @@ test-rocm:
 	./tests/test_gpu_args
 	./tests/test_gpu_args_cli.sh
 	./tests/test_prompt_prefix
+	./tests/test_kvchunk_core
 
 ds4: ds4_cli.o ds4_help.o ds4_prompt_prefix.o linenoise.o ds4_gpu_args.o $(CORE_OBJS)
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
@@ -797,6 +799,9 @@ ds4_web.o: ds4_web.c ds4_web.h
 
 ds4_kvstore.o: ds4_kvstore.c ds4_kvstore.h ds4.h ds4_ssd.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_kvstore.c
+
+ds4_kvchunk.o: ds4_kvchunk.c ds4_kvchunk.h
+	$(CC) $(CFLAGS) -c -o $@ ds4_kvchunk.c
 
 ds4_test.o: tests/ds4_test.c ds4_server.c ds4.h ds4_image.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h
 	$(CC) $(CFLAGS) -Wno-unused-function -c -o $@ tests/ds4_test.c
@@ -1406,6 +1411,17 @@ tests/test_prompt_prefix.o: tests/test_prompt_prefix.c ds4_prompt_prefix.h
 tests/test_prompt_prefix: tests/test_prompt_prefix.o ds4_prompt_prefix.o
 	$(CC) $(CFLAGS) -o $@ $^
 
+# The disk KV chunk store policy core: plain C, no GPU, no files.
+tests/test_kvchunk_core.o: tests/test_kvchunk_core.c ds4_kvchunk.h
+	$(CC) $(CFLAGS) -I. -c -o $@ $<
+
+tests/test_kvchunk_core: tests/test_kvchunk_core.o ds4_kvchunk.o
+	$(CC) $(CFLAGS) -o $@ $^
+
+.PHONY: test-kvchunk-core
+test-kvchunk-core: tests/test_kvchunk_core
+	./tests/test_kvchunk_core
+
 .PHONY: test-frontends
 test-frontends: ds4_test ds4_agent_test test-web-recovery
 	./ds4_test --server
@@ -1496,6 +1512,7 @@ clean:
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_ngram_state
 	rm -f tests/test_qwen_state_split
+	rm -f tests/test_kvchunk_core
 	rm -f tests/test_web_recovery
 	rm -f $(ROCM_HALO_OBJS) rocm/halo/output_b/code.inc tests/test_halo_shapes ds4-kernel-halo-moe tests/test_halo_moe_rocm.o
 	rm -f tests/test_metal_ssd_experts
