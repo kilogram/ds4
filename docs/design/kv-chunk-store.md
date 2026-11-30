@@ -546,11 +546,19 @@ Done:
   of 5 code mutations made them fail. One more assertion catches the
   fifth.
 - GPU e2e script (e11063b): `tests/kvchunk_server_e2e.sh`, six
-  scenarios. It has not run yet. `kilogram/check` passes on e11063b.
+  scenarios. `kilogram/check` passes on e11063b.
+- First GPU e2e run, at bb434f0: scenarios 2 to 5 passed. Scenario 1
+  found no system-end save (see "Found in the server wiring", 8).
+  Scenario 6 expected the truncated file to stay gone, but the prefill
+  writes the same chunk again under the same name. The check now
+  expects the scan to drop the file and the prefill to write it again.
+- System-end fix (481b704), scenario 6 check (d1f38e5). `ds4_test --server`
+  covers `kvchunk_system_end_pos`, and 6 of 6 code mutations make it
+  fail. `kilogram/check` passes on d1f38e5.
 
 Next:
 
-1. Run the e2e script on a GPU that does not serve production.
+1. Run the e2e script again on a GPU that does not serve production.
 2. An independent test pass over the core, the file layer and the
    wiring.
 3. `docs/SERVER.md` does not describe `--kv-chunk-store` yet.
@@ -577,7 +585,10 @@ Decisions in the server wiring:
    past the last cut. Cuts start past the live reuse or past the loaded
    chain, because a save below the chain's tip fails.
 6. System-end is skipped when a chunk load hit or the live session was
-   reused. It saves at `kv_cache_chat_anchor_pos`.
+   reused. It saves at the start of the last user turn before the first
+   assistant turn, found by the ChatML markers `<|im_start|>user` and
+   `<|im_start|>assistant`. When there is no such turn, or the prefix is
+   shorter than `--kv-cache-min-tokens`, one log line gives the reason.
 7. Raw completions (`/v1/completions`) do not load, cut, or save at
    system-end or turn-end. An evict still saves any session.
 8. A load that fails invalidates the session, resets the chain, and
@@ -603,6 +614,14 @@ Found in the server wiring:
 6. `kvchunk_anchor_key_len` needs an engine to render, so only its pure
    part has a CPU test. The e2e script checks the keys on a GPU.
 7. A turn-end save is skipped when the request ends in an error.
+8. Qwen ChatML writes roles as text, so `ds4_token_user` and
+   `ds4_token_assistant` return -1 for Qwen. So
+   `kv_cache_chat_anchor_pos` never finds a system end in a Qwen prompt.
+   The role markers belong in the engine's vocab (`ds4.c`), which this
+   branch does not change. So the server holds them. The old store has
+   the same gap: its cold chat-anchor checkpoint never fires on Qwen,
+   and it falls back to a whole-prompt cold checkpoint. That is not
+   changed here.
 
 Decisions in the file layer:
 
