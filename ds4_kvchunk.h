@@ -184,6 +184,11 @@ typedef struct {
 
 void ds4_kvchunk_stats_get(const ds4_kvchunk *kc, ds4_kvchunk_stats *out);
 
+/* out = the token hash of ids after prev, as the index computes it.  The
+ * file layer checks a chunk's ids against its name with it. */
+void ds4_kvchunk_token_hash(const ds4_kvchunk *kc, const ds4_kvchunk_hash *prev,
+                            const int *ids, size_t n, ds4_kvchunk_hash *out);
+
 bool ds4_kvchunk_chain_complete(const ds4_kvchunk *kc,
                                 const ds4_kvchunk_hash *leaf);
 /* The chain of leaf, root to leaf, or NULL if it is not complete (I3).

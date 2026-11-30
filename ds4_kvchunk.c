@@ -662,6 +662,11 @@ void ds4_kvchunk_stats_get(const ds4_kvchunk *kc, ds4_kvchunk_stats *out) {
     }
 }
 
+void ds4_kvchunk_token_hash(const ds4_kvchunk *kc, const ds4_kvchunk_hash *prev,
+                            const int *ids, size_t n, ds4_kvchunk_hash *out) {
+    token_hash(kc, prev, ids, n, out);
+}
+
 bool ds4_kvchunk_chain_complete(const ds4_kvchunk *kc,
                                 const ds4_kvchunk_hash *leaf) {
     int32_t *v;

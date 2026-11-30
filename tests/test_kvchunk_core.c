@@ -1121,6 +1121,27 @@ static void test_status_names(void) {
     }
 }
 
+/* The exported token hash is the design's: LE32 ids after prev, and the
+ * same value a plan names its checkpoint with. */
+static void test_token_hash(void) {
+    ds4_kvchunk *kc = mkkc();
+    ds4_kvchunk_chain *ch = ds4_kvchunk_chain_new();
+    int *t = seq(50, 0x10203);
+    ds4_kvchunk_hash r = root_h(), h;
+    ds4_kvchunk_token_hash(kc, &r, t, 50, &h);
+    CHECK(hval(h, ids_hash(&r, t, 50)));
+    ds4_kvchunk_hash empty = ids_hash(&r, t, 0);
+    ds4_kvchunk_token_hash(kc, &r, t, 0, &h);
+    CHECK(heq(&h, &empty));
+    ds4_kvchunk_save_plan sp;
+    CHECK(ds4_kvchunk_plan_save(kc, ch, t, 50, 50, &sp, err, sizeof(err)) == OK);
+    ds4_kvchunk_token_hash(kc, &r, t, 50, &h);
+    CHECK(heq(&h, &sp.hash));
+    free(t);
+    ds4_kvchunk_chain_free(ch);
+    ds4_kvchunk_free(kc);
+}
+
 /* ---- the in-memory KV directory for tests 8 and 9 ---- */
 
 enum { W_SESS = 4, W_TMPL = 3, W_TMPL_LEN = 48, W_MAX_TOK = 320, W_CAP = 400 };
@@ -2218,6 +2239,7 @@ int main(int argc, char **argv) {
     test_adopt_and_touch();
     test_reclaim();
     test_status_names();
+    test_token_hash();
     test_token_changes();
 
     wcount total;
