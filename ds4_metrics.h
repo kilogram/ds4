@@ -2,6 +2,7 @@
 #define DS4_METRICS_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 /* In-process Prometheus metrics for ds4-server (GET /metrics).
  *
@@ -51,6 +52,33 @@ void ds4_metrics_kv_miss(const char *reason);
  * ds4_kvstore_set_metrics_fn at server startup. */
 void ds4_metrics_kv_stored(int stored_tokens, int trimmed_tokens,
                            double stored_mib);
+
+/* Disk KV chunk store (ds4_kvchunk_store.h), at the sites of the "kv chunk
+ * saved", "kv chunk save failed" and "kv chunk load" log lines.  trigger and
+ * status are the names those lines print, and seconds is the time they
+ * print.  The tokens a hit loads from disk are not counted here: they are
+ * the reused tokens of ds4_metrics_prompt_done with source "disk-chunk". */
+
+/* A save that returned true, which may write no file: the sizes of the
+ * chunk and head files it committed (0 for none) and the files its reclaim
+ * deleted. */
+void ds4_metrics_kv_chunk_saved(const char *trigger, uint64_t chunk_bytes,
+                                uint64_t head_bytes, uint64_t files_deleted,
+                                double seconds);
+
+/* A save that returned false.  Its reclaim may have deleted files. */
+void ds4_metrics_kv_chunk_save_failed(uint64_t files_deleted, double seconds);
+
+/* Every load, whatever its status.  replayed_tokens: on a hit, the matched
+ * tokens the session must prefill again (n_tokens - head_end); 0 otherwise. */
+void ds4_metrics_kv_chunk_load_done(const char *status, uint64_t replayed_tokens,
+                                    double seconds);
+
+/* The index totals after each store call that can change them (open, save,
+ * load).  The caller samples them under the store's lock, so a scrape never
+ * waits for a save to finish. */
+void ds4_metrics_kv_chunk_store_size(uint64_t chunk_bytes, uint64_t head_bytes,
+                                     uint64_t entries);
 
 /* Bracket one inference job for ds4_active_requests: from just before it
  * is enqueued until its response completes (or enqueue fails).  Inference

@@ -45,6 +45,17 @@ typedef struct {
     double kv_stored_bytes_total;
     metrics_reason kv_hit[DS4_METRICS_REASONS_MAX];
     metrics_reason kv_miss[DS4_METRICS_REASONS_MAX];
+    /* Disk KV chunk store. */
+    metrics_reason kvchunk_saves[DS4_METRICS_REASONS_MAX];  /* by trigger */
+    uint64_t kvchunk_save_failures_total;
+    uint64_t kvchunk_chunk_bytes_total, kvchunk_head_bytes_total;
+    uint64_t kvchunk_reclaimed_files_total;
+    double kvchunk_save_seconds_total;
+    metrics_reason kvchunk_loads[DS4_METRICS_REASONS_MAX];  /* by status */
+    uint64_t kvchunk_replayed_tokens_total;
+    double kvchunk_load_seconds_total;
+    uint64_t kvchunk_store_chunk_bytes, kvchunk_store_head_bytes;
+    uint64_t kvchunk_store_entries;
     int active_jobs;
 } server_metrics;
 
@@ -162,6 +173,44 @@ void ds4_metrics_kv_stored(int stored_tokens, int trimmed_tokens,
     if (trimmed_tokens > 0)
         g_server_metrics.kv_trimmed_tokens_total += (uint64_t)trimmed_tokens;
     g_server_metrics.kv_stored_bytes_total += stored_mib * 1024.0 * 1024.0;
+    pthread_mutex_unlock(&g_server_metrics.mu);
+}
+
+void ds4_metrics_kv_chunk_saved(const char *trigger, uint64_t chunk_bytes,
+                                uint64_t head_bytes, uint64_t files_deleted,
+                                double seconds) {
+    pthread_mutex_lock(&g_server_metrics.mu);
+    metrics_reason_add(g_server_metrics.kvchunk_saves, trigger);
+    g_server_metrics.kvchunk_chunk_bytes_total += chunk_bytes;
+    g_server_metrics.kvchunk_head_bytes_total += head_bytes;
+    g_server_metrics.kvchunk_reclaimed_files_total += files_deleted;
+    g_server_metrics.kvchunk_save_seconds_total += seconds;
+    pthread_mutex_unlock(&g_server_metrics.mu);
+}
+
+void ds4_metrics_kv_chunk_save_failed(uint64_t files_deleted, double seconds) {
+    pthread_mutex_lock(&g_server_metrics.mu);
+    g_server_metrics.kvchunk_save_failures_total++;
+    g_server_metrics.kvchunk_reclaimed_files_total += files_deleted;
+    g_server_metrics.kvchunk_save_seconds_total += seconds;
+    pthread_mutex_unlock(&g_server_metrics.mu);
+}
+
+void ds4_metrics_kv_chunk_load_done(const char *status, uint64_t replayed_tokens,
+                                    double seconds) {
+    pthread_mutex_lock(&g_server_metrics.mu);
+    metrics_reason_add(g_server_metrics.kvchunk_loads, status);
+    g_server_metrics.kvchunk_replayed_tokens_total += replayed_tokens;
+    g_server_metrics.kvchunk_load_seconds_total += seconds;
+    pthread_mutex_unlock(&g_server_metrics.mu);
+}
+
+void ds4_metrics_kv_chunk_store_size(uint64_t chunk_bytes, uint64_t head_bytes,
+                                     uint64_t entries) {
+    pthread_mutex_lock(&g_server_metrics.mu);
+    g_server_metrics.kvchunk_store_chunk_bytes = chunk_bytes;
+    g_server_metrics.kvchunk_store_head_bytes = head_bytes;
+    g_server_metrics.kvchunk_store_entries = entries;
     pthread_mutex_unlock(&g_server_metrics.mu);
 }
 
@@ -319,6 +368,56 @@ char *ds4_metrics_render(int ctx_limit_tokens,
         mbuf_printf(&b, "ds4_reused_tokens_by_source_total{source=\"%s\"} %llu\n",
                     snap.kv_hit[i].name, (unsigned long long)snap.kv_hit[i].value);
     }
+    mbuf_puts(&b, "# HELP ds4_kv_chunk_saves_total KV chunk store saves that succeeded (some write no file), by trigger\n"
+                  "# TYPE ds4_kv_chunk_saves_total counter\n");
+    for (int i = 0; i < DS4_METRICS_REASONS_MAX; i++) {
+        if (!snap.kvchunk_saves[i].name[0]) break;
+        mbuf_printf(&b, "ds4_kv_chunk_saves_total{trigger=\"%s\"} %llu\n",
+                    snap.kvchunk_saves[i].name,
+                    (unsigned long long)snap.kvchunk_saves[i].count);
+    }
+    mbuf_puts(&b, "# HELP ds4_kv_chunk_save_failures_total KV chunk store saves that committed nothing\n"
+                  "# TYPE ds4_kv_chunk_save_failures_total counter\n");
+    mbuf_printf(&b, "ds4_kv_chunk_save_failures_total %llu\n",
+                (unsigned long long)snap.kvchunk_save_failures_total);
+    mbuf_puts(&b, "# HELP ds4_kv_chunk_written_bytes_total Bytes of the KV chunk store files saves committed, by file\n"
+                  "# TYPE ds4_kv_chunk_written_bytes_total counter\n");
+    mbuf_printf(&b, "ds4_kv_chunk_written_bytes_total{file=\"chunk\"} %llu\n",
+                (unsigned long long)snap.kvchunk_chunk_bytes_total);
+    mbuf_printf(&b, "ds4_kv_chunk_written_bytes_total{file=\"head\"} %llu\n",
+                (unsigned long long)snap.kvchunk_head_bytes_total);
+    mbuf_puts(&b, "# HELP ds4_kv_chunk_reclaimed_files_total Files the KV chunk store reclaim deleted\n"
+                  "# TYPE ds4_kv_chunk_reclaimed_files_total counter\n");
+    mbuf_printf(&b, "ds4_kv_chunk_reclaimed_files_total %llu\n",
+                (unsigned long long)snap.kvchunk_reclaimed_files_total);
+    mbuf_puts(&b, "# HELP ds4_kv_chunk_save_seconds_total Wall time of KV chunk store saves, failed ones included\n"
+                  "# TYPE ds4_kv_chunk_save_seconds_total counter\n");
+    mbuf_printf(&b, "ds4_kv_chunk_save_seconds_total %.3f\n", snap.kvchunk_save_seconds_total);
+    mbuf_puts(&b, "# HELP ds4_kv_chunk_loads_total KV chunk store loads, by status\n"
+                  "# TYPE ds4_kv_chunk_loads_total counter\n");
+    for (int i = 0; i < DS4_METRICS_REASONS_MAX; i++) {
+        if (!snap.kvchunk_loads[i].name[0]) break;
+        mbuf_printf(&b, "ds4_kv_chunk_loads_total{status=\"%s\"} %llu\n",
+                    snap.kvchunk_loads[i].name,
+                    (unsigned long long)snap.kvchunk_loads[i].count);
+    }
+    mbuf_puts(&b, "# HELP ds4_kv_chunk_replayed_tokens_total Matched tokens a KV chunk store hit prefills again (n_tokens - head_end)\n"
+                  "# TYPE ds4_kv_chunk_replayed_tokens_total counter\n");
+    mbuf_printf(&b, "ds4_kv_chunk_replayed_tokens_total %llu\n",
+                (unsigned long long)snap.kvchunk_replayed_tokens_total);
+    mbuf_puts(&b, "# HELP ds4_kv_chunk_load_seconds_total Wall time of KV chunk store loads\n"
+                  "# TYPE ds4_kv_chunk_load_seconds_total counter\n");
+    mbuf_printf(&b, "ds4_kv_chunk_load_seconds_total %.3f\n", snap.kvchunk_load_seconds_total);
+    mbuf_puts(&b, "# HELP ds4_kv_chunk_store_bytes Bytes the KV chunk store counts against its budgets, by file\n"
+                  "# TYPE ds4_kv_chunk_store_bytes gauge\n");
+    mbuf_printf(&b, "ds4_kv_chunk_store_bytes{file=\"chunk\"} %llu\n",
+                (unsigned long long)snap.kvchunk_store_chunk_bytes);
+    mbuf_printf(&b, "ds4_kv_chunk_store_bytes{file=\"head\"} %llu\n",
+                (unsigned long long)snap.kvchunk_store_head_bytes);
+    mbuf_puts(&b, "# HELP ds4_kv_chunk_store_entries Chunk files in the KV chunk store index\n"
+                  "# TYPE ds4_kv_chunk_store_entries gauge\n");
+    mbuf_printf(&b, "ds4_kv_chunk_store_entries %llu\n",
+                (unsigned long long)snap.kvchunk_store_entries);
     mbuf_puts(&b, "# HELP ds4_active_requests Inference requests in flight (queued or generating); excludes /metrics and other informational endpoints\n"
                   "# TYPE ds4_active_requests gauge\n");
     mbuf_printf(&b, "ds4_active_requests %d\n", active_jobs);
