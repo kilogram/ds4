@@ -1,0 +1,421 @@
+# KV chunk store: incremental disk checkpoints
+
+Status: design, revision 2 (2026-11-29). Not implemented.
+Revision 1 had an architect review: approve with changes. This revision
+applies those changes and the owner's scope decisions. It is not
+reviewed again.
+
+## Problem
+
+A disk KV checkpoint is one file with the full session state. Each save
+of a growing conversation writes the whole conversation again.
+
+- A conversation of N tokens, saved every D tokens, writes about
+  31 KiB × N² ÷ 2D.
+- Measured over 24 hours (several agents on one slot, Qwen3.8, 262K
+  context): 789 requests, 344 saves, 393 GiB written.
+- A 160K-token checkpoint is 5.3 GiB.
+- Each save also stages the full payload in `/tmp` and copies it.
+- The eviction score deletes the newest save first when the store is
+  full: 283 of 319 deleted files were never read.
+
+Goal: a save writes only the state that is new since the last save, and
+a new save is never the first to be deleted.
+
+## Facts about the state (Qwen3.8 Flash Next)
+
+| Part | Size | Behaviour |
+|---|---|---|
+| Rows: attention KV, indexer keys, block keys, positions | 31.5 KB per token | Append-only. Old rows never change. |
+| Head: GDN state and conv history of 36 linear layers, PLE history, n-gram context, mrope delta, logits | 113.5 MiB, fixed | Each token changes it. Valid at one position only. |
+
+1. Rows `0..n` are valid for every prefix of the conversation.
+2. A session can resume only at a position that has a head.
+3. A head can be captured only when the graph is at that position. Rows
+   can be saved for any position at or below the graph position.
+4. Replay of stored tokens from a head rebuilds the later state, up to
+   the float noise of a prefill. Nothing is sampled again.
+
+Facts 1 and 4 come from a code read. GPU tests 5 to 7 must confirm them.
+
+## How lookup works today
+
+- The key of a checkpoint is the SHA-1 of a text. Normally it is the
+  rendered tokens. After a reply with hidden reasoning it is the visible
+  transcript that the client will send back.
+- A request is rendered to text. The longest checkpoint whose text is a
+  byte prefix of the request wins. Tokens are not compared.
+- The load restores the stored tokens, hidden ones included. Only the
+  text after the key is tokenized.
+
+This design keeps that behaviour. For `/v1/messages` the key is the
+rendered tokens, because the client replays its reasoning. A trace of
+the measured day shows that every surviving save was found.
+
+## Concepts
+
+- **Checkpoint**: a position in a token chain. It always has a token
+  hash. It can have a text key and a head.
+- **Token hash**: `H_n = SHA256(H_n-1, token ids of the interval)`. It is
+  the identity of a checkpoint. The root value is the engine's state
+  identity: model, quant bits, payload ABI and steering settings.
+- **Chunk**: the rows and token ids between two consecutive checkpoints.
+  One immutable file, named by the token hash of its end.
+- **Head**: the fixed state at a checkpoint. A separate immutable file
+  with the same hash.
+- **Text key**: text length and text hash. A checkpoint has one only
+  where ds4 knows the text that the client will send back: at a cut in a
+  prefill and at a turn end.
+- **Chain**: a chunk and all its ancestors, by parent hash.
+- **Cursor**: the engine's row position. The store keeps it as an opaque
+  value.
+
+```
+            chunk A        chunk B         chunk C        chunk D
+tokens   [ S  V0  V1 ]  [ t0 t1 t2 V2 ]  [ t3  V3a ]    [ V3b ]
+parent       -              A               B              C
+text key  "S V0 V1"     "S V0 V1 V2"      none        "S V0 V1 V2 V3"
+head        disk           none            none          disk
+            (S, V = visible text; t = hidden reasoning)
+```
+
+## Rules
+
+1. A chunk file and a head file are written one time and never changed.
+2. A chunk names its parent by token hash. Its start position equals its
+   parent's end position. A load uses a chunk only if its chain is
+   complete.
+3. A lookup matches text keys only. A chunk without a text key is
+   reached through a parent link.
+4. Chunks from two token paths are never joined, even when their visible
+   text is equal.
+5. Two checkpoints can have the same text key. Both are valid matches.
+6. A parent's last-use time is never older than its child's.
+7. Deletion of a head never makes a chain invalid.
+8. Any subset of the files on disk is a valid store.
+9. One server uses one KV directory. The store does not check this.
+
+Where each rule is enforced:
+
+- **Rule 4**: the store derives the chain from the session's tokens. It
+  keeps the token list that it has hashed. At each save it takes the
+  common prefix with the live tokens, drops chain entries past that
+  prefix and continues from the last one left. No server path maintains
+  the chain. A chain test drives every reuse tier, a rewind, a cancel
+  and a failed write.
+- **Rule 6**: one clock value for each save or load, rounded to a
+  minute. Every touched file and every new file gets that value with
+  `utimensat`. The order is root to leaf, and the new file comes last.
+  A file whose mtime is already at that value is skipped. A property
+  test runs random saves, loads, reclaims, crashes and clock jumps.
+- **Rules 1 and 2**: the store adds a chunk to the chain only after its
+  rename succeeds. A failed write makes the next chunk longer. It never
+  leaves a missing parent.
+
+## Files
+
+All files are in the KV directory. A write goes to a temp file, in
+order, with no preallocation. Then it is renamed. Writes are
+synchronous, under the inference lock, with no `fsync`. There is no
+staging file: the engine gives the size of a row range before the write.
+
+- **Chunk** `<token hash>.kvc`
+  - Fixed header: magic, version, payload ABI, start and end position,
+    start and end cursor, parent hash, text key (optional), payload
+    length.
+  - Then: token ids of the interval, the rows.
+  - A chunk with a text key also holds the tool-call map for its whole
+    prefix. The map is frozen at write time.
+- **Head** `<token hash>.kvh`: header, cursor, payload length, the fixed
+  state.
+- There is no policy file. The last-use time is the file's mtime.
+- Nothing is rewritten in place. Today the store rewrites the header
+  for hit counts and rewrites the tool-map trailer. Both go away.
+
+Format version: the header starts with the magic and one version byte.
+Every format change raises it. A reader ignores a file of another
+version, but still counts it in the space budget, so it ages out. Old
+`.kv` files are ignored and never deleted, because ds4-agent writes its
+own session files in that format.
+
+Same position: a save at the position of the chain's last checkpoint is
+that checkpoint. It only adds a head file. A save of a hash that exists
+is a touch.
+
+## Life of a request
+
+1. Render the request to text. A hit on the live session uses no store.
+2. On a miss, save the outgoing session: rows since its last checkpoint,
+   and its head.
+3. Make one hash pass over the request text. Emit a digest at each text
+   length that the store knows. Look up each digest in the text map.
+4. Choose the match with the least work: tokens to prefill after the
+   match, plus tokens to replay from the nearest head at or before it.
+   Skip a match with a broken chain.
+5. Open every file of the chain. Then load rows `0..h` and the head at
+   `h`. If the live rows already share the prefix to `h`, load the head
+   only.
+6. The token list is the token ids of the chain. Prefill the stored
+   tokens from `h` to the match, then the tokenized rest of the text.
+7. Restore the tool-call map from the matched chunk.
+8. If a file fails, try the next match. Without one, prefill from text.
+9. Touch the chain (rule 6).
+
+## When checkpoints are taken
+
+| Trigger | Rows | Text key | Head on disk |
+|---|---|---|---|
+| End of the system prompt | yes | yes | always |
+| Every K tokens in a prefill (default 10,000) | yes | yes | by the T rule |
+| Turn end | yes | yes | by the T rule |
+| Eviction from the GPU, shutdown | yes | as known | always |
+
+- A cut in a prefill falls on a prefill chunk boundary that exists
+  today. Only the system prompt end adds a boundary.
+- The text key of a cut in a prefill is the matched key text plus the
+  rendered tokens after it, up to the cut.
+- The turn-end save runs after the server has recorded the tool ids and
+  the visible text of the turn.
+- If the graph cannot give a head (after a rewind with no snapshot), the
+  checkpoint has none. If the rows also fail, the chain does not
+  advance.
+- There is no cut inside a decode. The turn end covers it.
+- System prompts are not pinned. Rule 6 makes them the last to go.
+
+## Head policy
+
+A head equals 3,700 tokens of rows. A head on every reply would write
+about 85 GiB a day at 789 requests.
+
+- **T rule**: write a head if the rows since the last disk head on the
+  chain are at least as large as a head. T is the head size divided by
+  the row bytes per token. The engine gives both numbers.
+- Eviction, shutdown and the system prompt end write a head always.
+- Heads have their own space budget and their own LRU. Any policy is
+  safe for heads (rule 7).
+
+Effects:
+
+- A resume after a slot swap needs no replay.
+- A resume after a crash replays at most T tokens.
+- A fork to an earlier turn replays at most T tokens.
+
+## Index
+
+One scan at start gives all in-memory state: `readdir`, open, `fstat`,
+read of the fixed header. Today the store scans on every lookup.
+
+- **Index**: token hash → parent, positions, file, has-head, size.
+- **Text map**: (text length, text hash) → token hashes.
+- **LRU order**: from mtime.
+
+A 512 GiB store holds some thousands of files.
+
+## Space reclaim
+
+- Order: oldest mtime first. On a tie, the largest end position first.
+- Each entry is treated alone. The reclaim does not walk chains.
+- A chunk on the chain of a live slot is never deleted.
+- Deletion of a chunk also deletes its head.
+- A stranded chunk is unreachable and ages out.
+- **Safe policies**: a score that only rises with last-use time and
+  hits, and only falls with position. LRU, LFU and decayed hits are
+  safe. Scores with a size term, FIFO and random are not safe.
+- The first version is LRU. There are no hit counts.
+
+## Durability
+
+| Lost or damaged | Effect |
+|---|---|
+| Chunk | Its descendants are unreachable. The conversation resumes from the nearest intact ancestor that has a text key, and prefills the rest from text. Hidden reasoning after that point is gone. |
+| Head | A longer replay from the previous head. With no head, replay from stored tokens. |
+| mtimes | One poor reclaim round. |
+| Process memory | The scan rebuilds the index and the text map. |
+
+- The scan drops a file that is shorter than its header says. This
+  detects a write that a power loss cut short.
+- Temp files are deleted at start.
+- No transaction is needed (rules 1, 2 and 8).
+- Bit rot is left to the filesystem. No checksum.
+
+## Engine changes
+
+- Save and load of a row range between two cursors, with its size known
+  before the write.
+- Save and load of the head alone.
+- Three values for the store: the state identity, the head size and the
+  row bytes per token.
+- A full payload equals the chunks joined plus the head. A round-trip
+  test enforces this.
+- SHA-256 is already in the tree (`ds4_image.c`). It moves to a shared
+  place. No library is added: ds4 links only the math, thread and GPU
+  libraries.
+
+## Model families
+
+The store has no knowledge of a family. All family code is in the
+engine's two save and load pairs.
+
+| Family | Rows per token | Head | In the head |
+|---|---|---|---|
+| Qwen3.8 | 31.5 KB | 113.5 MiB | GDN state, conv history, PLE history, n-gram context, mrope delta, logits |
+| DeepSeek V4 Flash / Pro | 13.8 / 19.7 KB | 23 / 34 MiB | Raw KV ring (last 128 rows), compressor and index state, logits |
+| DeepSeek V4.1 Flash | 6.4 KB | 10.5 MiB | 128-slot window ring, previous KV when the position is odd, logits |
+| GLM 5.2 | 190 KB | 0.6 MB | Logits only. Every position can resume. |
+| GLM 5.3 Flash | 23.9 KB | 146 MiB | KDA conv and recurrent state, indexer partial pool, logits |
+
+- The split holds for every family: rows are append-only, and all state
+  of a partial unit (a ring, a partial pool, a compressor) is bounded
+  and goes in the head. For GLM and DeepSeek this comes from comments
+  and layout, not from every write path.
+- A cursor is not a token position. DeepSeek stores one compressed row
+  for 2 or 4 tokens. Qwen pools block keys by 4 tokens.
+- **First version: Qwen.** A family without the split writes one chunk
+  for `0..n` with no parent. That is today's behaviour in the new
+  format.
+- Each further family is one engine change of a few hundred lines, plus
+  GPU tests 5 to 7 for that family. None is planned now.
+- No family shifts the context or rewrites old rows. A full context is
+  an error. ds4-agent compacts by a new transcript, which is a new
+  chain.
+- Qwen MTP predictor rows are not stored. They affect draft quality
+  only. A load clears them, and new decode steps fill them again. To
+  store them later is a version change.
+- Vision sessions stay excluded, as today.
+- Distributed and tensor-parallel modes use the one-chunk form. Neither
+  runs Qwen.
+
+## Estimate for the measured day
+
+| | Today | This design |
+|---|---|---|
+| Rows | 393 GiB (full state on each save) | 16 to 99 GiB |
+| Heads at eviction (256) | in the above | about 29 GiB |
+| Heads by the T rule | in the above | at most the row figure |
+| Total | 393 GiB | 60 to 230 GiB |
+
+- The low row figure counts the 0.53 M generated tokens only. The high
+  figure counts all 2.83 M prefilled tokens as new.
+- Much of that prefill followed a deleted save. Rule 6 removes those
+  deletions, so the result should be near the low end.
+- A row is written again after a fork or a rewind, for the part since
+  the last common checkpoint.
+
+## Tests
+
+Done:
+
+1. Resume-miss trace: the saves were correct. The store deleted them.
+2. Key stability for `/v1/messages`: the key is a byte prefix of the
+   next request when the client replays its reasoning.
+3. Write estimate: the table above.
+4. Baseline: a CPU-only build of `ds4_test --server` passes. The real
+   entry point, `make test-rocm`, is not run yet.
+
+Before the engine split is accepted (GPU needed):
+
+5. Rows are append-only: save at n, decode to m with drafts and
+   rejections, save again. Rows `0..n` are byte-equal. Cut positions
+   are not multiples of 4.
+6. Head plus replay gives the same state, within a tolerance, or by an
+   equal greedy continuation.
+7. A prefill split at cut positions gives the same state as one piece.
+
+Part of the build (no GPU):
+
+8. Property test of reclaim (rule 6).
+9. Chain test over every path that changes the session (rule 4).
+
+## Deferred
+
+Each item was designed and then cut from the first version.
+
+- **Head ring in memory.** The last N heads of the live session, or
+  heads across conversations, so a fork or a swap needs no disk head.
+  First measure how often a request returns to a point behind the last
+  checkpoint.
+- **Background row writer.** Rows staged out of the GPU and written
+  during the client's round trip. A rewind can overwrite rows while the
+  writer reads them, so the copy to host memory must finish under the
+  inference lock.
+- **A threshold for eviction heads.** Skip the head if the last disk
+  head is near. It trades writes for a few seconds of replay.
+- **Distributed mode.** One wire change: the snapshot save request gets
+  a row range, a flags word (send rows, send head) and a ring slot
+  number, with ring capture, restore and drop reserved. A request of the
+  old size means "all rows, with head". An old worker rejects the longer
+  request with a clean error and keeps the connection. It closes the
+  connection on a new frame type, so none is added. The load is
+  unchanged: the coordinator joins the chain into one payload.
+- **Tensor-parallel mode.** V4.1 on ROCm streams one seekable payload to
+  the worker, so the store would give it the chain joined.
+- **Direct parallel reads** from disk into the row tensors.
+- **Compression of rows** (upstream PR 186).
+- **Hit-based reclaim.** It needs hit counts that survive a restart.
+
+## Rejected alternatives
+
+- Tune the save flags or skip small evictions: lowers the count, keeps
+  the N² cost.
+- RAM tier, NFS or a second disk: moves the writes, does not remove them.
+- A second live slot: disables MTP on ROCm.
+- One file per conversation, extended in place: loses older resume
+  points.
+- One file with many heads, copied on a branch: a full write per branch.
+- A tree with child counts: the touch rule gives the same safety.
+- A trie index: the lookup is one hash pass with a flat map.
+- Cuts only at turn ends: no cut inside a long prefill.
+- A disk head on every reply: about 85 GiB a day.
+- A policy log file: mtime is enough for LRU.
+- Pinned system prompts: prompts change, and rule 6 protects them.
+- Text keys alone as identity: breaks rule 4.
+- A random id per chunk: correct, but two saves of one path would not
+  share files.
+- Text keys at the end of thinking or between tool calls: no new bytes
+  in the key, or the text is not known at that time.
+- Chunk stores on workers: files would depend on the layer route.
+- Feature flags in the format: one version byte is enough.
+- A lock on the KV directory: one server per directory is assumed.
+- Payload checksums and `fsync`: left to the filesystem.
+- SHA-1 for the hashes: the store trusts the hash alone, and clients
+  supply the text.
+
+## Upstream discussion
+
+No maintainer comment exists on any of these threads.
+
+- Issue 444, comment of 2026-06-23: proposes a "tree of chunks" with
+  parent hashes and leaf-only eviction, and names the O(n²) disk cost.
+- Issues 1186, 1368, 1266, 444: the flat store evicts the checkpoint
+  that the next request needs. One report measured 332 GiB in 85 hours
+  with 98% of files unread.
+- Issue 209: the maintainer sees the disk store and the page cache as
+  the answer to multi-session use.
+- Issue 1359: a checkpoint that adds a prefill boundary changes greedy
+  output.
+- About 19 pull requests on the store are open. The eviction and
+  timing ones patch problems that this design removes.
+
+## Open points
+
+1. Tests 5 to 7.
+2. Names: "checkpoint" also means the session's token list in the
+   engine, and "head" also means an attention head.
+3. The size of the tool-call map for a long prefix.
+4. The MTP predictor's rows for prefilled spans can hold old content
+   today, because a reset does not clear the tensors.
+
+## Phases
+
+The branch is `kv-chunk-store`. Its base is the commit that production
+runs (4f5d225) plus the two image patches of the infra repo.
+
+0. A test driver for tests 5 to 7. It uses only the session API of
+   today, so the tests can run before any engine change.
+1. Engine, Qwen: save and load of a row range and of a head, with the
+   round-trip test.
+2. Store: a policy core with no IO (index, chain from tokens, lookup
+   choice, reclaim choice) with tests 8 and 9. Then files, scan, chain
+   load and all head triggers.
+
+Other families come later, one engine change each.
