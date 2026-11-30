@@ -1074,6 +1074,17 @@ else
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
 endif
 
+# Tests 5-7 of docs/design/kv-chunk-store.md; includes ds4.c like ngram_state.
+tests/test_qwen_state_split.o: tests/test_qwen_state_split.c ds4.c ds4.h ds4_tool_text.h ds4_qwen4_vision.h ds4_qwen4_unicode.inc
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -c -o $@ $<
+
+tests/test_qwen_state_split: tests/test_qwen_state_split.o $(filter-out ds4.o,$(CORE_OBJS))
+ifeq ($(UNAME_S),Darwin)
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -o $@ $^ $(METAL_LDLIBS)
+else
+	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+endif
+
 tests/test_qwen4_prefill.o: tests/test_qwen4_prefill.c ds4.h
 	$(CC) $(QUALITY_CFLAGS) -I. -c -o $@ $<
 
@@ -1484,6 +1495,7 @@ clean:
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_ngram_state
+	rm -f tests/test_qwen_state_split
 	rm -f tests/test_web_recovery
 	rm -f $(ROCM_HALO_OBJS) rocm/halo/output_b/code.inc tests/test_halo_shapes ds4-kernel-halo-moe tests/test_halo_moe_rocm.o
 	rm -f tests/test_metal_ssd_experts
@@ -1579,7 +1591,7 @@ test-qwen4-rocm-production: ds4-kernel-qwen-production
 qwen4-rocm-qa-build:
 	$(MAKE) -B ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_test ds4_agent_test \
 		gguf-tools/quality-testing/score_official \
-		tests/test_qwen4_ngram_state tests/test_qwen4_prefill tests/test_qwen4_vision \
+		tests/test_qwen4_ngram_state tests/test_qwen_state_split tests/test_qwen4_prefill tests/test_qwen4_vision \
 		tests/test_cuda_session_batch tests/test_cuda_mixed_batch \
 		tests/test_qwen4_rocm ds4-kernel-qwen-production \
 		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o $(ROCM_MMQ_OBJS) $(ROCM_HALO_OBJS)" \
@@ -1588,6 +1600,20 @@ qwen4-rocm-qa-build:
 		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
 		DS4_LINK_LIBS="$(ROCM_LDLIBS)" \
 		NVCC="$(HIPCC)" NVCCFLAGS="$(ROCM_CFLAGS)" CUDA_LDLIBS="$(ROCM_LDLIBS)"
+
+# Payload state split on ROCm: always the self-check; the model run (about
+# 15 min, several GiB in a new directory) only with
+# QWEN_STATE_SPLIT_MODEL=<gguf> QWEN_STATE_SPLIT_OUT=<dir>.
+.PHONY: test-qwen-state-split
+test-qwen-state-split:
+	$(MAKE) -B tests/test_qwen_state_split \
+		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o $(ROCM_MMQ_OBJS) $(ROCM_HALO_OBJS)" \
+		CFLAGS="$(CFLAGS) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD" \
+		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
+		DS4_LINK_LIBS="$(ROCM_LDLIBS)"
+	./tests/test_qwen_state_split --self-check
+	$(if $(QWEN_STATE_SPLIT_MODEL),./tests/test_qwen_state_split -m "$(QWEN_STATE_SPLIT_MODEL)" --out "$(QWEN_STATE_SPLIT_OUT)")
+
 # Compare production 2K/4K gate/up outputs with the current MMQ epilogue.
 tests/test_halo_moe_rocm.o: tests/test_halo_moe_rocm.cu cuda/mmq/ds4_mmq.h rocm/ds4_rocm_halo_moe.h
 	$(HIPCC) $(ROCM_CFLAGS) -DGGML_USE_HIP -I. -c -o $@ $<
