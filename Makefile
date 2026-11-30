@@ -750,7 +750,7 @@ endif
 ds4.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_gpu_copy.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_deepseek41_dspark.h ds4_linux_memory.h ds4_engram.h
 	$(CC) $(CFLAGS) -c -o $@ ds4.c
 
-ds4_image.o: ds4_image.c ds4_image.h third_party/iris/jpeg.h third_party/iris/png.h
+ds4_image.o: ds4_image.c ds4_image.h ds4_sha256.h third_party/iris/jpeg.h third_party/iris/png.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_image.c
 
 ds4_ssd.o: ds4_ssd.c ds4_ssd.h
@@ -1561,11 +1561,14 @@ clean:
 # The active tokenizer includes generated Unicode classes.
 ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc
 
+# SHA-256 is header-only; these units include it.
+ds4.o ds4_cpu.o ds4_cpu_test_hooks.o tests/test_qwen_state_split.o: ds4_sha256.h
+
 # Qwen independent CPU-reference kernels linked to the actual HIP backend.
 tests/test_qwen4_rocm.o: tests/test_qwen4_kernels.c ds4_gpu.h ds4.h ds4_qwen4_vision.h
 	$(CC) $(QUALITY_CFLAGS) $(ROCM_HOST_CFLAGS) -D_GNU_SOURCE -DDS4_ROCM_BUILD -I. -c -o $@ $<
 
-tests/qwen4_image_rocm.o: ds4_image.c ds4_image.h third_party/iris/jpeg.h third_party/iris/png.h
+tests/qwen4_image_rocm.o: ds4_image.c ds4_image.h ds4_sha256.h third_party/iris/jpeg.h third_party/iris/png.h
 	$(CC) $(CFLAGS) $(ROCM_HOST_CFLAGS) -c -o $@ $<
 
 tests/test_qwen4_rocm: tests/test_qwen4_rocm.o ds4_rocm.o tests/qwen4_image_rocm.o tests/test_rocm_engine_stub.o $(ROCM_MMQ_OBJS) $(ROCM_HALO_OBJS)
