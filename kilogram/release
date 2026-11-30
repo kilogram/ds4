@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Merge the pushed kilogram/* branches, build, test and tag a release
+# candidate. On failure, push the merge as `integrate` and file an issue.
+# See README.md for the branch layout and the rules this script follows.
+set -euo pipefail
+
+# The fork. Issues and pushes go here and nowhere else: inside a fork, gh
+# picks the parent repository unless the repository is named.
+readonly REPO="kilogram/ds4"
+readonly REMOTE="origin"
+readonly DEFAULT_BASE="$REMOTE/kyuz0/main-gfx1151"
+
+usage() {
+    cat <<'USAGE'
+usage: kilogram/release [--dry-run] [--base REF]
+
+Reads only branches pushed to the fork (origin = kilogram/ds4).
+
+  1. Start at the base (default: origin/kyuz0/main-gfx1151).
+  2. Merge each leaf kilogram/* branch, in name order. A leaf is a branch
+     that is not an ancestor of another kilogram/* branch.
+  3. Full ROCm build and `make test-rocm` in buildkit.
+  4. Tag the merge kilogram-vYYYYMMDDHHMM (UTC) and push the tag.
+
+If step 2 or 3 fails, the script pushes the last good merge as the branch
+`integrate` and files an issue on kilogram/ds4. It refuses to start while
+`integrate` exists on the fork: resolve the issue and delete the branch.
+
+  --dry-run   Merge, build and test. Push nothing, tag nothing, file nothing.
+  --base REF  Start from REF. Use with --dry-run to try a new base.
+
+Environment:
+  BUILDKIT_HOST          Required. The buildkitd that builds for x86-64.
+  DS4_IMAGE              Optional. Push the runtime image as $DS4_IMAGE:<tag>.
+  DS4_REGISTRY_INSECURE  Optional. Set to 1 if that registry is plain HTTP.
+USAGE
+}
+
+die() { echo "kilogram/release: $*" >&2; exit 2; }
+
+dry_run=0
+base="$DEFAULT_BASE"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --dry-run) dry_run=1 ;;
+        --base) [ $# -ge 2 ] || die "--base needs a ref"; base="$2"; shift ;;
+        *) usage >&2; die "unknown argument '$1'" ;;
+    esac
+    shift
+done
+
+for tool in git gh buildctl; do
+    command -v "$tool" >/dev/null || die "$tool is not on PATH"
+done
+[ -n "${BUILDKIT_HOST:-}" ] || die "BUILDKIT_HOST is not set"
+
+root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+# HTTPS pushes use the gh login, without a change to the user's git config.
+g() { git -C "$root" -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"; }
+
+url="$(g remote get-url "$REMOTE")"
+[[ "$url" =~ ^(https://github\.com/|git@github\.com:)kilogram/ds4(\.git)?$ ]] \
+    || die "remote '$REMOTE' is '$url', not $REPO"
+
+g fetch --quiet --prune "$REMOTE" "+refs/heads/*:refs/remotes/$REMOTE/*"
+if g rev-parse --verify --quiet "refs/remotes/$REMOTE/integrate" >/dev/null; then
+    die "branch 'integrate' exists on $REPO: resolve its issue, then delete the branch"
+fi
+base_sha="$(g rev-parse --verify --quiet "$base^{commit}")" || die "base '$base' does not exist"
+
+# Leaves: kilogram/* branches that no other kilogram/* branch contains.
+# Two branches at the same commit count as one: the first name wins.
+mapfile -t branches < <(g for-each-ref --sort=refname --format='%(refname:short)' \
+    "refs/remotes/$REMOTE/kilogram/")
+[ ${#branches[@]} -gt 0 ] || die "no kilogram/* branches on $REPO"
+leaves=()
+for b in "${branches[@]}"; do
+    covered=0
+    for c in "${branches[@]}"; do
+        [ "$b" = "$c" ] && continue
+        if g merge-base --is-ancestor "$b" "$c"; then
+            if [ "$(g rev-parse "$b")" != "$(g rev-parse "$c")" ] || [[ "$c" < "$b" ]]; then
+                covered=1; break
+            fi
+        fi
+    done
+    [ $covered -eq 1 ] || leaves+=("$b")
+done
+
+work="$(mktemp -d -t ds4-release.XXXXXX)"
+tree="$work/tree"
+log="$work/build.log"
+keep_work=0
+cleanup() {
+    g worktree remove --force "$tree" 2>/dev/null || true
+    [ $keep_work -eq 1 ] || rm -rf "$work"
+}
+trap cleanup EXIT
+g worktree add --quiet --detach "$tree" "$base_sha"
+t() { git -C "$tree" "$@"; }
+
+describe() {
+    echo "Base: \`$base\` at \`${base_sha:0:7}\`"
+    echo
+    echo "Leaves, in merge order:"
+    for l in "${leaves[@]}"; do
+        echo "- \`${l#"$REMOTE"/}\` at \`$(g rev-parse --short=7 "$l")\`"
+    done
+}
+
+# fail STAGE SUMMARY [DETAIL-FILE]: publish the failure and stop.
+fail() {
+    local stage="$1" summary="$2" detail="${3:-}" head body
+    head="$(t rev-parse HEAD)"
+    body="$work/issue.md"
+    {
+        echo "\`kilogram/release\` failed at the **$stage** step: $summary"
+        echo
+        describe
+        echo
+        echo "The branch \`integrate\` is the last good merge, \`${head:0:7}\`."
+        if [ -n "$detail" ] && [ -s "$detail" ]; then
+            echo; echo '```'; cat "$detail"; echo '```'
+        fi
+        echo
+        echo "To reproduce: \`kilogram/release --dry-run\`."
+        echo "When this is fixed, delete the \`integrate\` branch. The script"
+        echo "does not start while it exists."
+    } > "$body"
+    echo "kilogram/release: FAILED at $stage: $summary" >&2
+    [ -n "$detail" ] && [ -s "$detail" ] && cat "$detail" >&2
+    if [ $dry_run -eq 1 ]; then
+        echo "kilogram/release: dry run: no push and no issue" >&2
+    else
+        g push --quiet "$REMOTE" "$head:refs/heads/integrate"
+        gh issue create --repo "$REPO" \
+            --title "integrate failed at $stage ($(date -u +%Y-%m-%dT%H:%MZ))" \
+            --body-file "$body" >&2
+    fi
+    if [ -s "$log" ]; then
+        keep_work=1
+        echo "kilogram/release: full log: $log" >&2
+    fi
+    exit 1
+}
+
+# Step 2: one merge per leaf. A conflict names the branch that caused it.
+for leaf in "${leaves[@]}"; do
+    name="${leaf#"$REMOTE"/}"
+    if ! t merge --quiet --no-ff --no-edit -m "Merge $name into integrate" "$leaf" \
+            >"$work/merge.out" 2>&1; then
+        {
+            echo "Conflicted files:"
+            t diff --name-only --diff-filter=U
+        } > "$work/detail"
+        t merge --abort 2>/dev/null || true
+        fail "merge" "\`$name\` does not merge with the base and the leaves before it." "$work/detail"
+    fi
+done
+sha="$(t rev-parse HEAD)"
+
+# Step 3: full build and tests. The builder stage runs `make test-rocm`.
+buildkit() {
+    buildctl build --frontend dockerfile.v0 \
+        --local context="$tree" --local dockerfile="$tree/kilogram" \
+        --opt filename=Containerfile --progress=plain "$@" >>"$log" 2>&1
+}
+if ! buildkit --opt target=builder; then
+    grep -E "error:|Error [0-9]+|undefined symbol|FAIL|failed" "$log" \
+        | sed -E 's/^#[0-9]+ [0-9.]+ //' | sort -u | head -40 > "$work/detail" || true
+    fail "build and test" "the merge at \`${sha:0:7}\` does not build or does not pass \`make test-rocm\`." "$work/detail"
+fi
+
+tag="kilogram-v$(date -u +%Y%m%d%H%M)"
+if [ $dry_run -eq 1 ]; then
+    echo "kilogram/release: dry run ok: would tag ${sha:0:7} as $tag"
+    describe
+    exit 0
+fi
+
+# The image goes out before the tag, so a pushed tag always has its image.
+if [ -n "${DS4_IMAGE:-}" ]; then
+    out="type=image,name=$DS4_IMAGE:$tag,push=true"
+    [ "${DS4_REGISTRY_INSECURE:-0}" = 1 ] && out="$out,registry.insecure=true"
+    # No log excerpt in the issue: this log names the registry host.
+    buildkit --opt target=runtime --output "$out" \
+        || fail "image" "the runtime image for \`${sha:0:7}\` did not build or push. See the local log."
+fi
+
+t tag --annotate "$tag" --message "$tag
+
+$(describe)" "$sha"
+g push --quiet "$REMOTE" "refs/tags/$tag"
+echo "kilogram/release: ok: $tag at ${sha:0:7}"
+[ -n "${DS4_IMAGE:-}" ] && echo "kilogram/release: image $DS4_IMAGE:$tag"
+exit 0
