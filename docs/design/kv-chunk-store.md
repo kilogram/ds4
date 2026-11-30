@@ -407,8 +407,9 @@ No maintainer comment exists on any of these threads.
 
 ## Phases
 
-The branch is `kv-chunk-store`. Its base is the commit that production
-runs (4f5d225) plus the two image patches of the infra repo.
+The branch is `kilogram/kvcache`, on `kilogram/patches`. The metrics
+patch (`kilogram/metrics`) goes on top of it: the store keeps
+`ds4_kvstore_set_metrics_fn` and the metric names.
 
 0. A test driver for tests 5 to 7. It uses only the session API of
    today, so the tests can run before any engine change.
