@@ -99,8 +99,8 @@ help:
 ds4: ds4_cli.o ds4_help.o ds4_prompt_prefix.o linenoise.o ds4_gpu_args.o $(CORE_OBJS)
 	$(CC) $(CFLAGS) -o $@ ds4_cli.o ds4_help.o ds4_prompt_prefix.o linenoise.o ds4_gpu_args.o $(CORE_OBJS) $(METAL_LDLIBS)
 
-ds4-server: ds4_server.o ds4_help.o ds4_kvstore.o rax.o ds4_gpu_args.o $(CORE_OBJS)
-	$(CC) $(CFLAGS) -o $@ ds4_server.o ds4_help.o ds4_kvstore.o rax.o ds4_gpu_args.o $(CORE_OBJS) $(METAL_LDLIBS)
+ds4-server: ds4_server.o ds4_help.o ds4_kvstore.o ds4_kvchunk_store.o ds4_kvchunk.o rax.o ds4_gpu_args.o $(CORE_OBJS)
+	$(CC) $(CFLAGS) -o $@ ds4_server.o ds4_help.o ds4_kvstore.o ds4_kvchunk_store.o ds4_kvchunk.o rax.o ds4_gpu_args.o $(CORE_OBJS) $(METAL_LDLIBS)
 
 ds4-bench: ds4_bench.o ds4_help.o ds4_gpu_args.o $(CORE_OBJS)
 	$(CC) $(CFLAGS) -o $@ ds4_bench.o ds4_help.o ds4_gpu_args.o $(CORE_OBJS) $(METAL_LDLIBS)
@@ -277,9 +277,9 @@ tests/test_metal_dense_mpp: tests/test_metal_dense_mpp.o $(CORE_OBJS)
 test-metal-dense-mpp: tests/test_metal_dense_mpp
 	./tests/test_metal_dense_mpp
 
-cpu: ds4_cli_cpu.o ds4_server_cpu.o ds4_bench_cpu.o ds4_eval_cpu.o ds4_eval_cases.o ds4_agent_cpu.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o rax.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS)
+cpu: ds4_cli_cpu.o ds4_server_cpu.o ds4_bench_cpu.o ds4_eval_cpu.o ds4_eval_cases.o ds4_agent_cpu.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o ds4_kvchunk_store.o ds4_kvchunk.o linenoise.o rax.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS)
 	$(CC) $(CFLAGS) -o ds4 ds4_cli_cpu.o ds4_help.o ds4_prompt_prefix.o linenoise.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
-	$(CC) $(CFLAGS) -o ds4-server ds4_server_cpu.o ds4_help.o ds4_kvstore.o rax.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
+	$(CC) $(CFLAGS) -o ds4-server ds4_server_cpu.o ds4_help.o ds4_kvstore.o ds4_kvchunk_store.o ds4_kvchunk.o rax.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CFLAGS) -o ds4-bench ds4_bench_cpu.o ds4_help.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CFLAGS) -o ds4-eval ds4_eval_cpu.o ds4_eval_cases.o ds4_help.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CFLAGS) -o ds4-agent ds4_agent_cpu.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
@@ -335,11 +335,15 @@ test-rocm:
 	$(MAKE) -B ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test \
 		test-session-state test-tp-linux \
 		tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args tests/test_prompt_prefix \
+		tests/test_qwen_state_split \
+		tests/test_kvchunk_core \
+		tests/test_kvchunk_store \
 		ds4 ds4-server ds4-bench ds4-agent \
 		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o $(ROCM_MMQ_OBJS) $(ROCM_HALO_OBJS)" \
 		CFLAGS="$(CFLAGS) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD" \
 		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
 		DS4_LINK_LIBS="$(ROCM_LDLIBS)"
+	./tests/test_qwen_state_split --self-check
 	./ds4-eval --self-test-extractors
 	./ds4_agent_test
 	./ds4_test --server
@@ -348,11 +352,13 @@ test-rocm:
 	./tests/test_gpu_args
 	./tests/test_gpu_args_cli.sh
 	./tests/test_prompt_prefix
+	./tests/test_kvchunk_core
+	./tests/test_kvchunk_store
 
 ds4: ds4_cli.o ds4_help.o ds4_prompt_prefix.o linenoise.o ds4_gpu_args.o $(CORE_OBJS)
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
 
-ds4-server: ds4_server.o ds4_help.o ds4_kvstore.o rax.o ds4_gpu_args.o $(CORE_OBJS)
+ds4-server: ds4_server.o ds4_help.o ds4_kvstore.o ds4_kvchunk_store.o ds4_kvchunk.o rax.o ds4_gpu_args.o $(CORE_OBJS)
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
 
 ds4-bench: ds4_bench.o ds4_help.o ds4_gpu_args.o $(CORE_OBJS)
@@ -687,9 +693,9 @@ tests/test_cuda_dspark_moe: tests/test_cuda_dspark_moe.o $(CORE_OBJS)
 test-cuda-dspark-moe: tests/test_cuda_dspark_moe
 	./tests/test_cuda_dspark_moe
 
-cpu: ds4_cli_cpu.o ds4_server_cpu.o ds4_bench_cpu.o ds4_eval_cpu.o ds4_eval_cases.o ds4_agent_cpu.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o rax.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS)
+cpu: ds4_cli_cpu.o ds4_server_cpu.o ds4_bench_cpu.o ds4_eval_cpu.o ds4_eval_cases.o ds4_agent_cpu.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o ds4_kvchunk_store.o ds4_kvchunk.o linenoise.o rax.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS)
 	$(CC) $(CFLAGS) -o ds4 ds4_cli_cpu.o ds4_help.o ds4_prompt_prefix.o linenoise.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
-	$(CC) $(CFLAGS) -o ds4-server ds4_server_cpu.o ds4_help.o ds4_kvstore.o rax.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
+	$(CC) $(CFLAGS) -o ds4-server ds4_server_cpu.o ds4_help.o ds4_kvstore.o ds4_kvchunk_store.o ds4_kvchunk.o rax.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CFLAGS) -o ds4-bench ds4_bench_cpu.o ds4_help.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CFLAGS) -o ds4-eval ds4_eval_cpu.o ds4_eval_cases.o ds4_help.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CFLAGS) -o ds4-agent ds4_agent_cpu.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
@@ -750,7 +756,7 @@ endif
 ds4.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_gpu_copy.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_deepseek41_dspark.h ds4_linux_memory.h ds4_engram.h
 	$(CC) $(CFLAGS) -c -o $@ ds4.c
 
-ds4_image.o: ds4_image.c ds4_image.h third_party/iris/jpeg.h third_party/iris/png.h
+ds4_image.o: ds4_image.c ds4_image.h ds4_sha256.h third_party/iris/jpeg.h third_party/iris/png.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_image.c
 
 ds4_ssd.o: ds4_ssd.c ds4_ssd.h
@@ -777,7 +783,7 @@ ds4_prompt_prefix.o: ds4_prompt_prefix.c ds4_prompt_prefix.h ds4.h
 ds4_gpu_args.o: ds4_gpu_args.c ds4_gpu_args.h ds4_gpu_mgpu.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_gpu_args.c
 
-ds4_server.o: ds4_server.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h
+ds4_server.o: ds4_server.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h ds4_kvchunk_store.h ds4_kvchunk.h rax.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_server.c
 
 ds4_bench.o: ds4_bench.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
@@ -797,6 +803,9 @@ ds4_web.o: ds4_web.c ds4_web.h
 
 ds4_kvstore.o: ds4_kvstore.c ds4_kvstore.h ds4.h ds4_ssd.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_kvstore.c
+
+ds4_kvchunk.o: ds4_kvchunk.c ds4_kvchunk.h
+	$(CC) $(CFLAGS) -c -o $@ ds4_kvchunk.c
 
 ds4_test.o: tests/ds4_test.c ds4_server.c ds4.h ds4_image.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h
 	$(CC) $(CFLAGS) -Wno-unused-function -c -o $@ tests/ds4_test.c
@@ -822,7 +831,7 @@ ds4_cli_cpu.o: ds4_cli.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_prompt
 ds4_gpu_args_cpu.o: ds4_gpu_args.c ds4_gpu_args.h ds4_gpu_mgpu.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_gpu_args.c
 
-ds4_server_cpu.o: ds4_server.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h
+ds4_server_cpu.o: ds4_server.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h ds4_kvchunk_store.h ds4_kvchunk.h rax.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_server.c
 
 ds4_bench_cpu.o: ds4_bench.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
@@ -1068,6 +1077,17 @@ tests/test_qwen4_ngram_state.o: tests/test_qwen4_ngram_state.c ds4.c ds4.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -c -o $@ $<
 
 tests/test_qwen4_ngram_state: tests/test_qwen4_ngram_state.o $(filter-out ds4.o,$(CORE_OBJS))
+ifeq ($(UNAME_S),Darwin)
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -o $@ $^ $(METAL_LDLIBS)
+else
+	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+endif
+
+# Tests 5-7 of docs/design/kv-chunk-store.md; includes ds4.c like ngram_state.
+tests/test_qwen_state_split.o: tests/test_qwen_state_split.c ds4.c ds4.h ds4_tool_text.h ds4_qwen4_vision.h ds4_qwen4_unicode.inc
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -c -o $@ $<
+
+tests/test_qwen_state_split: tests/test_qwen_state_split.o $(filter-out ds4.o,$(CORE_OBJS))
 ifeq ($(UNAME_S),Darwin)
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -o $@ $^ $(METAL_LDLIBS)
 else
@@ -1375,11 +1395,11 @@ test-cuda-mixed-batch: tests/test_cuda_mixed_batch
 	DS4_TEST_MODEL="$(DS4_TEST_MODEL)" ./tests/test_cuda_mixed_batch
 endif
 
-ds4_test: ds4_test.o ds4_help.o ds4_kvstore.o rax.o $(CORE_OBJS)
+ds4_test: ds4_test.o ds4_help.o ds4_kvstore.o ds4_kvchunk_store.o ds4_kvchunk.o rax.o $(CORE_OBJS)
 ifeq ($(UNAME_S),Darwin)
-	$(CC) $(CFLAGS) -o $@ ds4_test.o ds4_help.o ds4_kvstore.o rax.o $(CORE_OBJS) $(METAL_LDLIBS)
+	$(CC) $(CFLAGS) -o $@ ds4_test.o ds4_help.o ds4_kvstore.o ds4_kvchunk_store.o ds4_kvchunk.o rax.o $(CORE_OBJS) $(METAL_LDLIBS)
 else
-	$(DS4_LINK) -o $@ ds4_test.o ds4_help.o ds4_kvstore.o rax.o $(CORE_OBJS) $(DS4_LINK_LIBS)
+	$(DS4_LINK) -o $@ ds4_test.o ds4_help.o ds4_kvstore.o ds4_kvchunk_store.o ds4_kvchunk.o rax.o $(CORE_OBJS) $(DS4_LINK_LIBS)
 endif
 
 ds4_agent_test: ds4_agent_test.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o $(CORE_OBJS)
@@ -1394,6 +1414,36 @@ tests/test_prompt_prefix.o: tests/test_prompt_prefix.c ds4_prompt_prefix.h
 
 tests/test_prompt_prefix: tests/test_prompt_prefix.o ds4_prompt_prefix.o
 	$(CC) $(CFLAGS) -o $@ $^
+
+# The disk KV chunk store policy core: plain C, no GPU, no files.
+tests/test_kvchunk_core.o: tests/test_kvchunk_core.c ds4_kvchunk.h
+	$(CC) $(CFLAGS) -I. -c -o $@ $<
+
+tests/test_kvchunk_core: tests/test_kvchunk_core.o ds4_kvchunk.o
+	$(CC) $(CFLAGS) -o $@ $^
+
+.PHONY: test-kvchunk-core
+test-kvchunk-core: tests/test_kvchunk_core
+	./tests/test_kvchunk_core
+
+# The file layer of the disk KV chunk store: plain C, a fake engine, a
+# mkdtemp directory.
+ds4_kvchunk_store.o: ds4_kvchunk_store.c ds4_kvchunk_store.h ds4_kvchunk.h ds4_sha256.h
+	$(CC) $(CFLAGS) -c -o $@ ds4_kvchunk_store.c
+
+tests/test_kvchunk_store.o: tests/test_kvchunk_store.c ds4_kvchunk_store.h ds4_kvchunk.h ds4_sha256.h
+	$(CC) $(CFLAGS) -I. -c -o $@ $<
+
+tests/test_kvchunk_store: tests/test_kvchunk_store.o ds4_kvchunk_store.o ds4_kvchunk.o
+	$(CC) $(CFLAGS) -o $@ $^
+
+.PHONY: test-kvchunk-store
+test-kvchunk-store: tests/test_kvchunk_store
+	./tests/test_kvchunk_store
+
+# ds4_test includes ds4_server.c, which binds the chunk store.  An extra
+# prerequisites line, so the ds4_test.o rule above stays as it is.
+ds4_test.o: ds4_kvchunk_store.h ds4_kvchunk.h
 
 .PHONY: test-frontends
 test-frontends: ds4_test ds4_agent_test test-web-recovery
@@ -1468,8 +1518,8 @@ test-quality-api: tests/test_quality_api.c gguf-tools/quality-testing/score_offi
 	python3 tests/test_collect_official.py
 
 .PHONY: test-raw-completions
-tests/test_raw_completions: tests/test_raw_completions.c ds4_server.c ds4.h ds4_kvstore.h ds4_tool_text.h $(CPU_CORE_OBJS) ds4_help.o ds4_kvstore.o rax.o
-	$(CC) $(CFLAGS) -Wno-unused-function -DDS4_NO_GPU -I. -ffunction-sections -fdata-sections -o $@ $< $(CPU_CORE_OBJS) ds4_help.o ds4_kvstore.o rax.o -Wl,$(if $(filter Darwin,$(UNAME_S)),-dead_strip,--gc-sections) $(LDLIBS)
+tests/test_raw_completions: tests/test_raw_completions.c ds4_server.c ds4.h ds4_kvstore.h ds4_kvchunk_store.h ds4_kvchunk.h ds4_tool_text.h $(CPU_CORE_OBJS) ds4_help.o ds4_kvstore.o ds4_kvchunk_store.o ds4_kvchunk.o rax.o
+	$(CC) $(CFLAGS) -Wno-unused-function -DDS4_NO_GPU -I. -ffunction-sections -fdata-sections -o $@ $< $(CPU_CORE_OBJS) ds4_help.o ds4_kvstore.o ds4_kvchunk_store.o ds4_kvchunk.o rax.o -Wl,$(if $(filter Darwin,$(UNAME_S)),-dead_strip,--gc-sections) $(LDLIBS)
 
 test-raw-completions: tests/test_raw_completions
 	./tests/test_raw_completions
@@ -1484,6 +1534,9 @@ clean:
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_ngram_state
+	rm -f tests/test_qwen_state_split
+	rm -f tests/test_kvchunk_core
+	rm -f tests/test_kvchunk_store
 	rm -f tests/test_web_recovery
 	rm -f $(ROCM_HALO_OBJS) rocm/halo/output_b/code.inc tests/test_halo_shapes ds4-kernel-halo-moe tests/test_halo_moe_rocm.o
 	rm -f tests/test_metal_ssd_experts
@@ -1549,11 +1602,14 @@ clean:
 # The active tokenizer includes generated Unicode classes.
 ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc
 
+# SHA-256 is header-only; these units include it.
+ds4.o ds4_cpu.o ds4_cpu_test_hooks.o tests/test_qwen_state_split.o: ds4_sha256.h
+
 # Qwen independent CPU-reference kernels linked to the actual HIP backend.
 tests/test_qwen4_rocm.o: tests/test_qwen4_kernels.c ds4_gpu.h ds4.h ds4_qwen4_vision.h
 	$(CC) $(QUALITY_CFLAGS) $(ROCM_HOST_CFLAGS) -D_GNU_SOURCE -DDS4_ROCM_BUILD -I. -c -o $@ $<
 
-tests/qwen4_image_rocm.o: ds4_image.c ds4_image.h third_party/iris/jpeg.h third_party/iris/png.h
+tests/qwen4_image_rocm.o: ds4_image.c ds4_image.h ds4_sha256.h third_party/iris/jpeg.h third_party/iris/png.h
 	$(CC) $(CFLAGS) $(ROCM_HOST_CFLAGS) -c -o $@ $<
 
 tests/test_qwen4_rocm: tests/test_qwen4_rocm.o ds4_rocm.o tests/qwen4_image_rocm.o tests/test_rocm_engine_stub.o $(ROCM_MMQ_OBJS) $(ROCM_HALO_OBJS)
@@ -1579,7 +1635,7 @@ test-qwen4-rocm-production: ds4-kernel-qwen-production
 qwen4-rocm-qa-build:
 	$(MAKE) -B ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_test ds4_agent_test \
 		gguf-tools/quality-testing/score_official \
-		tests/test_qwen4_ngram_state tests/test_qwen4_prefill tests/test_qwen4_vision \
+		tests/test_qwen4_ngram_state tests/test_qwen_state_split tests/test_qwen4_prefill tests/test_qwen4_vision \
 		tests/test_cuda_session_batch tests/test_cuda_mixed_batch \
 		tests/test_qwen4_rocm ds4-kernel-qwen-production \
 		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o $(ROCM_MMQ_OBJS) $(ROCM_HALO_OBJS)" \
@@ -1588,6 +1644,20 @@ qwen4-rocm-qa-build:
 		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
 		DS4_LINK_LIBS="$(ROCM_LDLIBS)" \
 		NVCC="$(HIPCC)" NVCCFLAGS="$(ROCM_CFLAGS)" CUDA_LDLIBS="$(ROCM_LDLIBS)"
+
+# Payload state split on ROCm: always the self-check; the model run (about
+# 15 min, several GiB in a new directory) only with
+# QWEN_STATE_SPLIT_MODEL=<gguf> QWEN_STATE_SPLIT_OUT=<dir>.
+.PHONY: test-qwen-state-split
+test-qwen-state-split:
+	$(MAKE) -B tests/test_qwen_state_split \
+		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o $(ROCM_MMQ_OBJS) $(ROCM_HALO_OBJS)" \
+		CFLAGS="$(CFLAGS) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD" \
+		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
+		DS4_LINK_LIBS="$(ROCM_LDLIBS)"
+	./tests/test_qwen_state_split --self-check
+	$(if $(QWEN_STATE_SPLIT_MODEL),./tests/test_qwen_state_split -m "$(QWEN_STATE_SPLIT_MODEL)" --out "$(QWEN_STATE_SPLIT_OUT)")
+
 # Compare production 2K/4K gate/up outputs with the current MMQ epilogue.
 tests/test_halo_moe_rocm.o: tests/test_halo_moe_rocm.cu cuda/mmq/ds4_mmq.h rocm/ds4_rocm_halo_moe.h
 	$(HIPCC) $(ROCM_CFLAGS) -DGGML_USE_HIP -I. -c -o $@ $<
