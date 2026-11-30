@@ -17089,6 +17089,161 @@ static void test_kvchunk_live_anchor(void) {
     TEST_ASSERT(a.text == NULL);
 }
 
+/* kvchunk_cut_key_len against a plain statement of its contract, for every
+ * request, anchor and rendering over a two-letter alphabet up to five bytes.
+ * The key is the anchor bytes and the rendering when the rendering is the
+ * request's next bytes, and 0 else.  Whatever it returns is a length of the
+ * request the client sent, so the key text is a byte prefix of it. */
+static void test_kvchunk_cut_key_len_exhaustive(void) {
+    size_t cases = 0, wrong = 0, not_prefix = 0;
+    for (size_t rl = 0; rl <= 5; rl++) {
+        for (unsigned rb = 0; rb < (1u << rl); rb++) {
+            char req[8];
+            for (size_t i = 0; i < rl; i++) req[i] = (char)('a' + ((rb >> i) & 1));
+            for (size_t anchor = 0; anchor <= rl + 1; anchor++) {
+                for (size_t sl = 0; sl <= 5; sl++) {
+                    for (unsigned sb = 0; sb < (1u << sl); sb++) {
+                        char rend[8];
+                        for (size_t i = 0; i < sl; i++) rend[i] = (char)('a' + ((sb >> i) & 1));
+                        const bool fits = anchor <= rl && sl <= rl - anchor &&
+                                          (sl == 0 || memcmp(req + anchor, rend, sl) == 0);
+                        const size_t want = fits ? anchor + sl : 0;
+                        const size_t got = kvchunk_cut_key_len(req, rl, anchor, rend, sl);
+                        cases++;
+                        wrong += got != want;
+                        not_prefix += got > rl;
+                        /* The same with the empty rendering passed as NULL. */
+                        if (sl == 0) wrong += kvchunk_cut_key_len(req, rl, anchor, NULL, 0) != want;
+                    }
+                }
+            }
+        }
+    }
+    TEST_ASSERT(cases > 20000);
+    TEST_ASSERT(wrong == 0);
+    TEST_ASSERT(not_prefix == 0);
+    /* A request with bytes that are not text: lengths, not C strings. */
+    const char bin[] = {'a', 0, (char)0xff, 'b'};
+    const char rend[] = {0, (char)0xff, 'x'};
+    TEST_ASSERT(kvchunk_cut_key_len(bin, 4, 1, rend, 2) == 3);
+    TEST_ASSERT(kvchunk_cut_key_len(bin, 4, 1, rend, 3) == 0);
+    TEST_ASSERT(kvchunk_cut_key_len(bin, 4, 4, NULL, 0) == 4);
+}
+
+/* kvchunk_system_end_pos against a brute-force reading of its contract on
+ * every token list over a small alphabet: the start of the last user marker
+ * that begins before the first assistant marker, when it is at least
+ * min_tokens, else -1 with a reason.  Markers that overlap each other and
+ * themselves are included. */
+static void test_kvchunk_system_end_pos_exhaustive(void) {
+    struct { int user[3], nu, asst[3], na, alpha[3], nalpha, max_len; } cfg[] = {
+        {{1, 10, 0}, 2, {1, 11, 0}, 2, {1, 10, 11}, 3, 8},
+        {{1, 1, 2}, 3, {1, 2, 0}, 2, {1, 2, 5}, 3, 8},
+        {{7, 0, 0}, 1, {7, 7, 0}, 2, {7, 5, 0}, 2, 9},
+    };
+    size_t cases = 0, wrong = 0, bad_reason = 0, bad_pos = 0;
+    for (size_t c = 0; c < sizeof(cfg) / sizeof(cfg[0]); c++) {
+        const ds4_tokens user = {.v = cfg[c].user, .len = cfg[c].nu, .cap = cfg[c].nu};
+        const ds4_tokens asst = {.v = cfg[c].asst, .len = cfg[c].na, .cap = cfg[c].na};
+        for (int len = 0; len <= cfg[c].max_len; len++) {
+            long total = 1;
+            for (int i = 0; i < len; i++) total *= cfg[c].nalpha;
+            for (long code = 0; code < total; code++) {
+                int p[12];
+                long x = code;
+                for (int i = 0; i < len; i++) {
+                    p[i] = cfg[c].alpha[x % cfg[c].nalpha];
+                    x /= cfg[c].nalpha;
+                }
+                const ds4_tokens prompt = {.v = p, .len = len, .cap = len};
+                /* Reading of the contract: where each marker starts. */
+                int first_asst = -1, last_user = -1;
+                for (int i = 0; i + cfg[c].na <= len && first_asst < 0; i++) {
+                    if (!memcmp(p + i, cfg[c].asst, (size_t)cfg[c].na * sizeof(int))) first_asst = i;
+                }
+                const int limit = first_asst < 0 ? len : first_asst;
+                for (int i = 0; i + cfg[c].nu <= len && i < limit; i++) {
+                    if (!memcmp(p + i, cfg[c].user, (size_t)cfg[c].nu * sizeof(int))) last_user = i;
+                }
+                for (int min = 0; min <= 3; min += 3) {
+                    const char *why = "unset";
+                    const int want = last_user >= min ? last_user : -1;
+                    const int got = kvchunk_system_end_pos(&prompt, &user, &asst, min, &why);
+                    cases++;
+                    wrong += got != want;
+                    if (got >= 0) {
+                        bad_reason += why != NULL;
+                        bad_pos += got < min ||
+                                   memcmp(p + got, cfg[c].user, (size_t)cfg[c].nu * sizeof(int)) != 0 ||
+                                   (first_asst >= 0 && got >= first_asst);
+                    } else {
+                        bad_reason += why == NULL;
+                    }
+                }
+            }
+        }
+    }
+    TEST_ASSERT(cases > 40000);   /* the enumeration ran, not an empty loop */
+    TEST_ASSERT(wrong == 0);
+    TEST_ASSERT(bad_reason == 0);
+    TEST_ASSERT(bad_pos == 0);
+}
+
+/* The text anchor for every kind of live reuse: only the request's own
+ * tokens, and a live text tier with reused tokens, tie a text to the cut.
+ * Tool-output tiers, token and rewind tiers and raw completions give none,
+ * so their cuts get no key.  A cut outside the prompt gets no key either. */
+static void test_kvchunk_live_anchor_every_reuse_kind(void) {
+    static char text[] = "0123456789";
+    const slot_reuse_kind kinds[] = {
+        REUSE_NONE, REUSE_RESPONSES_VISIBLE, REUSE_RESPONSES_TOOL_OUTPUT,
+        REUSE_ANTHROPIC_TOOL_OUTPUT, REUSE_MEMORY_REWIND, REUSE_MEMORY_TOKEN,
+        REUSE_THINKING_VISIBLE, REUSE_MEMORY_TEXT,
+    };
+    for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+        for (int cached = 0; cached <= 7; cached += 7) {
+            for (int own = 0; own <= 1; own++) {
+                for (int req_kind = 0; req_kind < 3; req_kind++) {
+                    request r = {0};
+                    r.kind = req_kind == 1 ? REQ_COMPLETION : REQ_CHAT;
+                    r.prompt_text = req_kind == 2 ? NULL : text;
+                    ds4_tokens effective = {0};
+                    slot_reuse ru = {.kind = kinds[k], .reuse_tokens = cached ? 7 : 0,
+                                     .suffix_off = 4};
+                    const ds4_tokens *prompt = own ? &r.prompt : &effective;
+                    kvchunk_text_anchor a = kvchunk_live_anchor(&r, prompt, &ru, cached);
+                    const bool text_tier = kinds[k] == REUSE_RESPONSES_VISIBLE ||
+                                           kinds[k] == REUSE_THINKING_VISIBLE ||
+                                           kinds[k] == REUSE_MEMORY_TEXT;
+                    const bool want = req_kind == 0 && (own || (cached > 0 && text_tier));
+                    TEST_ASSERT((a.text != NULL) == want);
+                    if (!want) {
+                        TEST_ASSERT(a.prompt == NULL && a.text_len == 0 && a.anchor_len == 0 &&
+                                    a.anchor_base == 0);
+                        continue;
+                    }
+                    TEST_ASSERT(a.prompt == prompt && a.text == text && a.text_len == 10);
+                    TEST_ASSERT(own ? (a.anchor_base == 0 && a.anchor_len == 0)
+                                    : (a.anchor_base == 7 && a.anchor_len == 4));
+                }
+            }
+        }
+    }
+    /* A cut outside the prompt, or an anchor without text, is no key.  These
+     * return before any rendering, so no engine is needed. */
+    int toks[] = {1, 2, 3, 4, 5, 6};
+    const ds4_tokens prompt = {.v = toks, .len = 6, .cap = 6};
+    kvchunk_text_anchor a = {.prompt = &prompt, .anchor_base = 2, .text = text, .text_len = 10};
+    TEST_ASSERT(kvchunk_anchor_key_len(NULL, &a, 1) == 0);    /* below the anchor */
+    TEST_ASSERT(kvchunk_anchor_key_len(NULL, &a, 7) == 0);    /* past the prompt */
+    TEST_ASSERT(kvchunk_anchor_key_len(NULL, &a, -1) == 0);
+    a.text = NULL;
+    TEST_ASSERT(kvchunk_anchor_key_len(NULL, &a, 4) == 0);
+    a.text = text;
+    a.prompt = NULL;
+    TEST_ASSERT(kvchunk_anchor_key_len(NULL, &a, 4) == 0);
+}
+
 /* Reuse-aware slot routing: the probe must recognize every way a request
  * can reuse a slot's live state, and the router must steer requests that can
  * reuse nothing away from resident checkpoints. */
@@ -23994,6 +24149,9 @@ static void ds4_server_unit_tests_run(void) {
     test_kvchunk_cut_key_len();
     test_kvchunk_system_end_pos();
     test_kvchunk_live_anchor();
+    test_kvchunk_cut_key_len_exhaustive();
+    test_kvchunk_system_end_pos_exhaustive();
+    test_kvchunk_live_anchor_every_reuse_kind();
     test_multimodal_prefill_resume_frontier();
     test_batched_live_continuation_slot_binding();
     test_live_continuation_contract();
