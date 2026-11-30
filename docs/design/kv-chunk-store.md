@@ -538,12 +538,71 @@ Done:
   layout and the guarantees S1-S8. `tests/test_kvchunk_store.c` uses a
   fake engine, and `make test-rocm` runs it. All 16 store mutations
   make it fail. `kilogram/check` passes.
+- Phase 2, S5 fix (aaf1c0e): a file that cannot be opened is skipped,
+  not deleted.
+- Phase 2, server wiring (8bc5f7e): `--kv-chunk-store` in
+  `ds4_server.c`, off by default. CPU tests in `ds4_test --server` cover
+  the flag, the store choice, the cut text key and the live anchor. 4
+  of 5 code mutations made them fail. One more assertion catches the
+  fifth.
+- GPU e2e script (e11063b): `tests/kvchunk_server_e2e.sh`, six
+  scenarios. It has not run yet. `kilogram/check` passes on e11063b.
 
 Next:
 
-1. Phase 2, server wiring in `ds4_server.c`: bind the engine table, map
-   the triggers, pass every slot's chain as live.
-2. An independent test pass over the core and the file layer.
+1. Run the e2e script on a GPU that does not serve production.
+2. An independent test pass over the core, the file layer and the
+   wiring.
+3. `docs/SERVER.md` does not describe `--kv-chunk-store` yet.
+4. Prod sets `--kv-cache-continued-interval-tokens 0`, so the chunk store
+   would make no prefill cuts there. Decide the interval before a
+   deploy turns the flag on.
+
+Decisions in the server wiring:
+
+1. The budget split is the simplest one: a quarter of
+   `--kv-disk-space-mb` for heads, the rest for chunks. The default is
+   4096 MiB, as for the old store.
+2. Locks: `inference_mu` (recursive), then `kv_mu` around each store
+   call. A slot's chain changes only under `kv_mu`. `tool_mu` is taken
+   under `inference_mu` only. No new mutex.
+3. Saves are synchronous under those locks. A long save stalls the other
+   slots.
+4. Text keys. System-end and prefill-cut: the request text bytes that
+   the anchor covers, then the rendering of the tokens after it, when
+   that rendering is the request's next bytes. Else no key. Turn-end,
+   evict and shutdown: the remembered visible text, else the rendering
+   of the session's tokens, as the old store does.
+5. A cut falls at the first prefill chunk boundary at least one interval
+   past the last cut. Cuts start past the live reuse or past the loaded
+   chain, because a save below the chain's tip fails.
+6. System-end is skipped when a chunk load hit or the live session was
+   reused. It saves at `kv_cache_chat_anchor_pos`.
+7. Raw completions (`/v1/completions`) do not load, cut, or save at
+   system-end or turn-end. An evict still saves any session.
+8. A load that fails invalidates the session, resets the chain, and
+   prefills in full. It deletes nothing.
+9. The chunk store opens in `main` or the server exits 1. The old store
+   continues when its open fails.
+10. Without the split, the old store serves and one warning line says
+    so. `--kv-chunk-store` without `--kv-disk-dir` exits 2.
+
+Found in the server wiring:
+
+1. A chunk hit sets no old-store ext flags. So the Responses
+   missing-reasoning warning can fire after a chunk hit, and a thinking
+   visible continuation is not known.
+2. The tool-memory restore for messages and the canonicalize rebuild
+   from disk do nothing in chunk mode.
+3. A hit with `head_end == 0` syncs from 0 and gets no head at the
+   chain's end until the next save.
+4. System-end repeats the prefill-failure block a third time. It also
+   ignores `--kv-cache-cold-max-tokens`.
+5. The chain-tip rule (decision 5) is a trap for any new trigger: a save
+   below the tip fails, and the server must not ask for one.
+6. `kvchunk_anchor_key_len` needs an engine to render, so only its pure
+   part has a CPU test. The e2e script checks the keys on a GPU.
+7. A turn-end save is skipped when the request ends in an error.
 
 Decisions in the file layer:
 
