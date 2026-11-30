@@ -338,6 +338,7 @@ test-rocm:
 		tests/test_qwen_state_split \
 		tests/test_kvchunk_core \
 		tests/test_kvchunk_store \
+		tests/test_metrics \
 		ds4 ds4-server ds4-bench ds4-agent \
 		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o $(ROCM_MMQ_OBJS) $(ROCM_HALO_OBJS)" \
 		CFLAGS="$(CFLAGS) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD" \
@@ -354,6 +355,7 @@ test-rocm:
 	./tests/test_prompt_prefix
 	./tests/test_kvchunk_core
 	./tests/test_kvchunk_store
+	./tests/test_metrics
 
 ds4: ds4_cli.o ds4_help.o ds4_prompt_prefix.o linenoise.o ds4_gpu_args.o $(CORE_OBJS)
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
