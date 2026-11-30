@@ -11999,7 +11999,8 @@ static void kvchunk_save(server *s, server_slot *slot, ds4_kvchunk_trigger trigg
                "ds4-server: kv chunk saved slot=%d trigger=%s kind=%s start=%u end=%u "
                "bytes=%llu head=%s key=%s deleted=%zu %.1f ms",
                slot->id, kvchunk_trigger_name(trigger), kvchunk_kind_name(r.kind),
-               r.start, r.end, (unsigned long long)r.bytes_written,
+               r.start, r.end,
+               (unsigned long long)(r.chunk_bytes_written + r.head_bytes_written),
                r.head_written ? "yes" : "no", text && r.chunk_written ? "yes" : "no",
                r.files_deleted, (now_sec() - t0) * 1000.0);
 }
