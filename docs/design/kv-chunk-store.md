@@ -33,10 +33,13 @@ a new save is never the first to be deleted.
 2. A session can resume only at a position that has a head.
 3. A head can be captured only when the graph is at that position. Rows
    can be saved for any position at or below the graph position.
-4. Replay of stored tokens from a head rebuilds the later state, up to
-   the float noise of a prefill. Nothing is sampled again.
+4. Replay of stored tokens from a head rebuilds the later state as
+   closely as a second prefill with another chunk schedule does. The
+   tokens are exact, and nothing is sampled again.
 
-Facts 1 and 4 come from a code read. GPU tests 5 to 7 must confirm them.
+GPU tests 5 to 7 checked facts 1 and 4 on 2026-11-30 (see "Tests").
+Fact 1 holds exactly. Fact 4 holds only as closely as two prefill
+schedules agree, and that is not bit-equal.
 
 ## How lookup works today
 
@@ -170,8 +173,13 @@ is a touch.
 | Turn end | yes | yes | by the T rule |
 | Eviction from the GPU, shutdown | yes | as known | always |
 
-- A cut in a prefill falls on a prefill chunk boundary that exists
-  today. Only the system prompt end adds a boundary.
+- A sync call splits its tokens into prefill chunks (8,192 by default),
+  counted from the start of that call. A cut on such a boundary changes
+  nothing: test 7 gave byte-equal state. So a K cut is placed on the
+  next chunk boundary of the running sync, not at a fixed position.
+- A cut at any other position changes the later state as much as
+  another chunk schedule does. The system prompt end is such a cut.
+  Today's cold checkpoint has the same effect (issue 1359).
 - The text key of a cut in a prefill is the matched key text plus the
   rendered tokens after it, up to the cut.
 - The turn-end save runs after the server has recorded the tool ids and
@@ -312,14 +320,36 @@ Done:
 4. Baseline: a CPU-only build of `ds4_test --server` passes. The real
    entry point, `make test-rocm`, is not run yet.
 
-Before the engine split is accepted (GPU needed):
+GPU run of 2026-11-30 (`tests/test_qwen_state_split.c`, Qwen3.8 Q4 on
+ROCm, 32K context, branch commit a5115cb):
 
-5. Rows are append-only: save at n, decode to m with drafts and
-   rejections, save again. Rows `0..n` are byte-equal. Cut positions
-   are not multiples of 4.
-6. Head plus replay gives the same state, within a tolerance, or by an
-   equal greedy continuation.
-7. A prefill split at cut positions gives the same state as one piece.
+5. **Rows are append-only: pass.** Save at 6,002 tokens, decode 600
+   tokens with 565 verify cycles and 532 rejected drafts, save again.
+   All 50 row regions are byte-equal.
+6. **Head plus replay: close, not equal.** Load the save at 6,002,
+   prefill the same 600 tokens, compare with the decoded state. No
+   tensor is byte-equal. Logits differ by 0.12 on average and 1.18 at
+   most. The argmax is the same, and 64 greedy tokens are identical.
+7. **Prefill boundaries.**
+   - A cut on a chunk boundary of the sync, with a save there:
+     byte-equal in every region.
+   - Cuts at 4,001 and 9,002, against one sync with a boundary at
+     8,192: no tensor is byte-equal. Logits differ by 0.27 on average
+     and 1.9 at most. The argmax is the same, and 64 greedy tokens are
+     identical.
+
+What this means:
+
+- The difference in test 6 is of the same size as the difference in
+  test 7. A replay from a head is as good as any second prefill, which
+  is what a resume from an older checkpoint does today.
+- The engine's state depends on the chunk schedule, with or without
+  this design.
+- A save of a hash that exists keeps the first rows. A later run that
+  computed the same tokens with another schedule then continues on rows
+  that differ by this amount. The design accepts this.
+- Speed on this run: prefill 550 tokens/s at 6K to 12K, replay of 600
+  tokens in 1.6 s. A replay of T = 3,700 tokens is about 7 to 10 s.
 
 Part of the build (no GPU):
 
@@ -398,7 +428,8 @@ No maintainer comment exists on any of these threads.
 
 ## Open points
 
-1. Tests 5 to 7.
+1. Is the test 6 and 7 difference acceptable for sampled output? Only
+   the argmax and a greedy continuation were compared.
 2. Names: "checkpoint" also means the session's token list in the
    engine, and "head" also means an attention head.
 3. The size of the tool-call map for a long prefix.
