@@ -62,9 +62,12 @@ RUN printf '%s\n' '#!/bin/sh' \
 # file gets a new mtime only when its content changed. One cache is then
 # correct for every worktree and branch. No --delete: it would remove the
 # objects. A file removed from the source stays in the cache.
+# The filter skips what .gitignore names: build products in the source tree
+# come from a different build (for example a CPU build) and must not reach
+# the cache. Change the cache id to drop a cache that holds wrong objects.
 RUN --mount=type=bind,target=/src \
-    --mount=type=cache,target=/build/ds4,id=ds4-strix-halo,sharing=locked \
-    rsync -rlpc /src/ /build/ds4/ \
+    --mount=type=cache,target=/build/ds4,id=ds4-strix-halo-2,sharing=locked \
+    rsync -rlpc --filter=':- .gitignore' /src/ /build/ds4/ \
     && make -j${DS4_JOBS} test-rocm MAKE=/usr/local/bin/make-incr \
        ROCM_ARCH=gfx1151 CFLAGS="${DS4_CFLAGS}"
 

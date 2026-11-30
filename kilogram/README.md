@@ -47,6 +47,10 @@ The incremental build keeps objects in a buildkit cache mount and does not
 force a rebuild. An object can be stale if a Makefile rule misses a
 header. When a result looks wrong, run `--full`.
 
+The check does not copy files that `.gitignore` names. Objects and
+binaries from a local build stay out of the cache. Add each new build
+product to `.gitignore`.
+
 The check does not run on a GPU. It cannot find a wrong result or a slow
 kernel. Those need a run on the hardware with a model.
 
