@@ -11690,7 +11690,11 @@ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
  * Locks: inference_mu (recursive; prefill callbacks run under it), then
  * kv_mu around each store call.  The store has no lock of its own, and a
  * slot's chain changes only under kv_mu.  tool_mu is taken under
- * inference_mu only, never together with kv_mu. */
+ * inference_mu only, never together with kv_mu.  The metrics hooks take only
+ * ds4_metrics.c's own lock, which is a leaf: they may run under kv_mu.
+ *
+ * Metrics: each save or load line has a hook at its site with the same
+ * numbers, and each store call samples the index size under kv_mu. */
 
 static uint64_t kvchunk_rows_bytes(void *ss, uint32_t from, uint32_t to) {
     return ds4_session_rows_bytes(ss, (ds4_row_cursor){from}, (ds4_row_cursor){to});
@@ -11791,6 +11795,7 @@ static bool kvchunk_open(server *s, const char *dir, uint64_t budget_mb,
     }
     ds4_kvchunk_stats st;
     ds4_kvchunk_stats_get(ds4_kvchunk_store_index(s->kvchunk), &st);
+    ds4_metrics_kv_chunk_store_size(st.chunk_bytes, st.head_bytes, st.entries);
     server_log(DS4_LOG_DEFAULT,
                "ds4-server: kv chunk store dir=%s chunk_budget=%llu MiB head_budget=%llu MiB "
                "entries=%zu heads=%zu foreign=%zu cut_interval=%d",
@@ -11798,6 +11803,14 @@ static bool kvchunk_open(server *s, const char *dir, uint64_t budget_mb,
                (unsigned long long)(cfg.head_budget >> 20),
                st.entries, st.heads, st.foreign, opt.continued_interval_tokens);
     return true;
+}
+
+/* Give the metrics the index totals after a save or load.  The caller holds
+ * kv_mu, which guards the index; the scrape takes no server lock. */
+static void kvchunk_sample_size(server *s) {
+    ds4_kvchunk_stats st;
+    ds4_kvchunk_stats_get(ds4_kvchunk_store_index(s->kvchunk), &st);
+    ds4_metrics_kv_chunk_store_size(st.chunk_bytes, st.head_bytes, st.entries);
 }
 
 /* The text key of a save at tokens [0, base + n): the request's first
@@ -11986,15 +11999,20 @@ static void kvchunk_save(server *s, server_slot *slot, ds4_kvchunk_trigger trigg
     const double t0 = now_sec();
     pthread_mutex_lock(&s->kv_mu);
     const bool ok = ds4_kvchunk_store_save(s->kvchunk, &a, &r, err, sizeof(err));
+    kvchunk_sample_size(s);
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
     free(map);
+    const double secs = now_sec() - t0;
     if (!ok) {
+        ds4_metrics_kv_chunk_save_failed(r.files_deleted, secs);
         server_log(DS4_LOG_WARNING,
                    "ds4-server: kv chunk save failed slot=%d trigger=%s pos=%d: %s",
                    slot->id, kvchunk_trigger_name(trigger), pos, err);
         return;
     }
+    ds4_metrics_kv_chunk_saved(kvchunk_trigger_name(trigger), r.chunk_bytes_written,
+                               r.head_bytes_written, r.files_deleted, secs);
     server_log(DS4_LOG_KVCACHE,
                "ds4-server: kv chunk saved slot=%d trigger=%s kind=%s start=%u end=%u "
                "bytes=%llu head=%s key=%s deleted=%zu %.1f ms",
@@ -12002,7 +12020,7 @@ static void kvchunk_save(server *s, server_slot *slot, ds4_kvchunk_trigger trigg
                r.start, r.end,
                (unsigned long long)(r.chunk_bytes_written + r.head_bytes_written),
                r.head_written ? "yes" : "no", text && r.chunk_written ? "yes" : "no",
-               r.files_deleted, (now_sec() - t0) * 1000.0);
+               r.files_deleted, secs * 1000.0);
 }
 
 /* Save the whole live session, keyed by the visible transcript the client
@@ -12049,6 +12067,7 @@ static bool kvchunk_try_load(server *s, server_slot *slot, const request *req,
         ds4_kvchunk_store_load(s->kvchunk, slot->session, slot->kvchunk_chain,
                                text, text_len, (uint64_t)time(NULL), &r, err, sizeof(err));
     if (st == DS4_KVCHUNK_STORE_FAILED) ds4_kvchunk_chain_reset(slot->kvchunk_chain);
+    kvchunk_sample_size(s);
     pthread_mutex_unlock(&s->kv_mu);
     if (st == DS4_KVCHUNK_STORE_FAILED) ds4_session_invalidate(slot->session);
     if (st == DS4_KVCHUNK_STORE_HIT) {
@@ -12069,11 +12088,15 @@ static bool kvchunk_try_load(server *s, server_slot *slot, const request *req,
     pthread_mutex_unlock(&s->inference_mu);
     if (st == DS4_KVCHUNK_STORE_HIT && r.tool_map_len)
         kvchunk_restore_tool_map(s, r.tool_map, r.tool_map_len);
+    const double secs = now_sec() - t0;
+    ds4_metrics_kv_chunk_load_done(kvchunk_status_name(st),
+                                   st == DS4_KVCHUNK_STORE_HIT ? r.n_tokens - r.head_end : 0,
+                                   secs);
     server_log(st == DS4_KVCHUNK_STORE_FAILED ? DS4_LOG_WARNING : DS4_LOG_KVCACHE,
                "ds4-server: kv chunk load slot=%d status=%s n_tokens=%u head_end=%u "
                "text_len=%llu dropped=%zu %.1f ms%s%s",
                slot->id, kvchunk_status_name(st), r.n_tokens, r.head_end,
-               (unsigned long long)r.text_len, r.files_dropped, (now_sec() - t0) * 1000.0,
+               (unsigned long long)r.text_len, r.files_dropped, secs * 1000.0,
                st == DS4_KVCHUNK_STORE_FAILED ? ": " : "",
                st == DS4_KVCHUNK_STORE_FAILED ? err : "");
     ds4_kvchunk_store_load_result_free(&r);
