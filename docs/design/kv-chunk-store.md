@@ -351,6 +351,26 @@ What this means:
 - Speed on this run: prefill 550 tokens/s at 6K to 12K, replay of 600
   tokens in 1.6 s. A replay of T = 3,700 tokens is about 7 to 10 s.
 
+Round trip of the split (RT), run on 2026-11-30 at fba6a84: pass.
+
+- Rows 0..4,001, 4,001..6,303 and 6,303..6,602 plus the head at 6,602,
+  loaded into a new session, give a full payload byte-equal to a direct
+  save outside the MTP block. This held after 279 verify cycles.
+- Rows 0..4,001 saved at 4,001 and at 6,602 are byte-equal.
+- 64 greedy tokens from the loaded session and from the saved one are
+  identical.
+- A load of rows 0..4,001 with the head at 4,001, then a replay of
+  2,601 tokens, is close and not equal: logits differ by 0.056 on
+  average and 0.43 at most, and the argmax is the same. This matches
+  tests 6 and 7.
+- Every bad load was refused: no begin, a short or cut blob, other
+  rows, rows out of order, a wrong token count, a head of another
+  position.
+- Speed: the split load of 6,602 rows takes less than 0.1 s from the
+  page cache. The replay of 2,601 tokens takes 5.5 s.
+- Sizes: 30.0 KiB of rows per token (120.2 MiB for 4,001 rows). The
+  head is 113.5 MiB.
+
 Part of the build (no GPU):
 
 8. Property test of reclaim (rule 6).
@@ -505,16 +525,12 @@ Done:
   GPU. `make test-rocm` now runs that self-check.
 - `kilogram/check --full` passes on 76da5b4. The CPU build and the
   self-check pass on each commit. The GPU build of the driver is
-  compiled by the check, but RT has not run on a GPU.
+  compiled by the check.
+- RT passed on the GPU on 2026-11-30 at fba6a84. See "Tests".
 
 Next:
 
-1. Run RT on the ROCm host. It loads the model, then runs about as long
-   as T5 and T6 together:
-   `./tests/test_qwen_state_split -m <gguf> --out <new dir> --only RT`.
-   Then run all four tests once without `--only`. Record the RT verdict
-   and the F1 against F3 difference under "Tests".
-2. Then phase 2, the store.
+1. Phase 2, the store.
 
 Decisions in phase 1 (see "Phase 1" for the format):
 
