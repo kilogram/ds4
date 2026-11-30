@@ -168,8 +168,12 @@ typedef struct {
     uint32_t start, end;
     bool chunk_written;                  /* a new chunk file */
     bool head_written;
-    uint64_t bytes_written;
-    size_t files_deleted;                /* by the reclaim */
+    /* Sizes of the files this save committed; 0 for a file it did not
+     * commit.  A write that failed is not counted. */
+    uint64_t chunk_bytes_written;
+    uint64_t head_bytes_written;
+    size_t files_deleted;                /* by the reclaim; set for every
+                                          * return, a failed save too */
 } ds4_kvchunk_store_save_result;
 
 /* Save tokens[0, pos) of the session: plan, reclaim, touch, write, commit.
