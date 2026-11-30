@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Incremental ROCm build and `make test-rocm` for a source tree, in
+# buildkit. This is the check entry point for the fork. See README.md.
+set -euo pipefail
+
+usage() {
+    cat <<'USAGE'
+usage: kilogram/check [--full] [TREE]
+
+Build TREE for ROCm gfx1151 and run `make test-rocm`. TREE defaults to
+the repository that holds this script. The tests need no GPU and no model.
+
+  --full   Full build with no object cache (the release build). Slower.
+
+Needs buildctl on PATH and BUILDKIT_HOST set to a buildkitd that can
+build for x86-64. Prints one line on success. On failure it prints the
+error lines and the path of the full log.
+USAGE
+}
+
+target=check
+tree=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --full) target=builder ;;
+        -*) echo "kilogram/check: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+        *) tree="$1" ;;
+    esac
+    shift
+done
+
+here="$(cd "$(dirname "$0")" && pwd)"
+tree="$(cd "${tree:-$here/..}" && pwd)"
+[ -f "$tree/kilogram/Containerfile" ] \
+    || { echo "kilogram/check: $tree has no kilogram/Containerfile" >&2; exit 2; }
+command -v buildctl >/dev/null \
+    || { echo "kilogram/check: buildctl is not on PATH" >&2; exit 2; }
+[ -n "${BUILDKIT_HOST:-}" ] \
+    || { echo "kilogram/check: BUILDKIT_HOST is not set" >&2; exit 2; }
+
+log="$(mktemp -t ds4-check.XXXXXX.log)"
+start=$(date +%s)
+if buildctl build --frontend dockerfile.v0 \
+        --local context="$tree" --local dockerfile="$tree/kilogram" \
+        --opt filename=Containerfile --opt target="$target" \
+        --progress=plain >"$log" 2>&1; then
+    echo "kilogram/check: ok ($target, $(( $(date +%s) - start )) s)"
+    rm -f "$log"
+else
+    echo "kilogram/check: FAILED ($target, $(( $(date +%s) - start )) s)" >&2
+    grep -E "error:|Error [0-9]+|undefined symbol|FAIL|failed" "$log" \
+        | sed -E 's/^#[0-9]+ [0-9.]+ //' | sort -u | head -40 >&2 || true
+    echo "kilogram/check: full log: $log" >&2
+    exit 1
+fi
