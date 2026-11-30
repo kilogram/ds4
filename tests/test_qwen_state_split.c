@@ -1,10 +1,12 @@
-/* Qwen3.8 state-split driver: tests 5-7 of docs/design/kv-chunk-store.md.
+/* Qwen3.8 state-split driver: tests 5-7 of docs/design/kv-chunk-store.md
+ * and the round trip of its phase 1 engine split.
  *
  * The chunk store assumes that a Qwen3.8 session payload splits into ROW
  * data (one record per token, append-only) and a fixed-size HEAD that a load
- * plus a replay of the missing tokens rebuilds.  This driver checks both
- * claims on a real model through today's session API only (sync, the
- * server's greedy MTP decode, argmax, eval, save_payload, load_payload).
+ * plus a replay of the missing tokens rebuilds.  T5-T7 check both claims on
+ * a real model through the full-payload session API (sync, the server's
+ * greedy MTP decode, argmax, eval, save_payload, load_payload).  RT checks
+ * the engine's row and head blobs (ds4_session_save_rows and the rest).
  *
  *   T5  rows are append-only.  Sync N0 tokens, save A.  Decode M tokens with
  *       the server's speculative loop, save B.  Every ROW region of A must
@@ -15,6 +17,19 @@
  *   T7  a prefill boundary changes nothing.  S1 syncs N1 tokens in one call
  *       (P1).  S2 syncs with cuts at odd positions (P2).  S3 cuts on prefill
  *       chunk multiples (P3).  P1 vs P2 and P1 vs P3 as in T6.
+ *   RT  the split round trip.  S1 syncs to a (odd, inside the N0 prefill) and
+ *       saves rows [0,a) and head(a); it syncs N0, MTP-decodes to n (as T5)
+ *       and saves the full payload F1, rows [0,a) [a,b) [b,n) (b odd, inside
+ *       the decode) and head(n).  Each blob is as long as its *_bytes().
+ *       S2 loads the three row blobs and head(n) and saves F2: every non-MTP
+ *       region must equal F1's, and F2 has no MTP rows.  Rows [0,a) are the
+ *       same bytes at a and at n.  Bad loads (short blob, wrong range, out of
+ *       order, wrong token count, head of another position, no begin) must
+ *       fail and leave S2 invalid.  Reported, not judged: 64 greedy tokens
+ *       from F1 and from S2, and F1 against S3 = rows [0,a) + head(a) + a
+ *       sync to n.  Exit 1 when any RT check fails.
+ *
+ * --only T5,T6,T7,RT runs a subset.  T6 needs T5's payloads, so it brings T5.
  *
  * Payload layout, payload version 2 (mirrors qwen4_session_save_payload):
  *
@@ -60,15 +75,17 @@
  * only.  It writes every payload to --out (which must be new or empty),
  * never overwrites (O_EXCL) and deletes nothing.  One session exists at a
  * time.  Exit 0 when nothing failed, 1 on a hard failure (layout mismatch,
- * API error, T5 row difference), 2 on usage errors.  --self-check needs no
- * GPU and no model: it tests the parser and comparator on synthetic
- * payloads and the size formulas against literal constants.
+ * API error, T5 row difference, an RT check), 2 on usage errors.
+ * --self-check needs no GPU and no model: it tests the parser and
+ * comparator on synthetic payloads, the size formulas against literal
+ * constants, the split's blob sizes and block ranges against the parser,
+ * its blob headers on synthetic files, and SHA-256 against FIPS 180-4.
  */
 #include "../ds4.c"
 
 #include <dirent.h>
 
-#define QS_PAYLOAD_TAG 0x51573802u  /* DS4_QWEN4_PAYLOAD_TAG, which exists only in GPU builds */
+#define QS_PAYLOAD_TAG 0x51573802u  /* a literal copy of DS4_QWEN4_PAYLOAD_TAG; the self-check compares them */
 #define QS_BLOCK_ROWS 4u            /* the indexer pools 4 rows into one block key */
 #define QS_HEADER_BYTES (DS4_SESSION_PAYLOAD_U32_FIELDS * 4u)
 #define QS_MAX_REGIONS (4 * DS4_MAX_LAYER + 8)  /* 4 per attention layer + 8 whole-model */
@@ -76,6 +93,9 @@
 #define QS_ACCEPT_CAP 17            /* the server's accepted-token buffer (toks[17]) */
 #define QS_MAX_CONT 1024            /* continuation buffer bound; the default is 64 */
 #define QS_MAX_PROMPT_REPEAT 64     /* story copies tried before giving up on a short file */
+#define QS_RT_SMALL_ROWS 5          /* RT's small blobs: rows [0,5) and [4,9), each 5 rows and 1 block */
+#define QS_RT_SMALL_FROM 4
+#define QS_RT_SMALL_END (QS_RT_SMALL_FROM + QS_RT_SMALL_ROWS)
 #define QS_MIB (1024.0 * 1024.0)
 
 /* ---------------------------------------------------------------- layout */
@@ -573,13 +593,16 @@ static void qs_verdict_text(const qs_state_diff *d, int match, int n, char *buf,
 
 /* ---------------------------------------------------------------- config */
 
+enum { QS_ONLY_T5 = 1u, QS_ONLY_T6 = 2u, QS_ONLY_T7 = 4u, QS_ONLY_RT = 8u, QS_ONLY_ALL = 15u };
+
 typedef struct {
     const char *model;
     const char *prompt_path;
     const char *out_dir;
+    unsigned only;   /* QS_ONLY_* bits of the tests to run */
     int ctx;
-    int n0;          /* T5 prefill */
-    int m;           /* T5 decode */
+    int n0;          /* T5 and RT prefill */
+    int m;           /* T5 and RT decode */
     int n1;          /* T7 prefill */
     int cut1, cut2;  /* T7 S2 cuts */
     int cont;        /* greedy continuation length */
@@ -590,6 +613,7 @@ typedef struct {
 
 static const qs_config qs_defaults = {
     .prompt_path = "tests/long_context_story_prompt.txt",
+    .only = QS_ONLY_ALL,
     .ctx = 32768,
     .n0 = 6002,      /* about 6000; 6002 mod 4 = 2 leaves a partial block key */
     .m = 600,
@@ -605,8 +629,20 @@ static int qs_decode_target(int n0, int m) {
     return target % 4 == 0 ? target + 1 : target;
 }
 
+/* RT's cuts: a inside the prefill and b inside the decode, both odd, so
+ * neither is a multiple of 4.  n is T5's decode target. */
+typedef struct {
+    int a, b, n;
+} qs_rt_cuts;
+
+static qs_rt_cuts qs_rt_cuts_for(const qs_config *c) {
+    const int n = qs_decode_target(c->n0, c->m);
+    return (qs_rt_cuts){(int)((int64_t)c->n0 * 2 / 3) | 1, (c->n0 + (n - c->n0) / 2) | 1, n};
+}
+
 static int qs_validate(const qs_config *c, uint32_t chunk, char *err, size_t errlen) {
     const int target = qs_decode_target(c->n0, c->m);
+    const qs_rt_cuts rt = qs_rt_cuts_for(c);
     const int ch = (int)chunk;
     if (c->ctx <= 0) snprintf(err, errlen, "--ctx must be positive");
     else if (c->n0 <= 0 || c->n0 % 4 == 0) snprintf(err, errlen, "--n0 %d must be positive and not a multiple of 4", c->n0);
@@ -619,7 +655,11 @@ static int qs_validate(const qs_config *c, uint32_t chunk, char *err, size_t err
     else if (c->cut1 % 4 == 0 || c->cut2 % 4 == 0) snprintf(err, errlen, "cuts %d and %d must not be multiples of 4", c->cut1, c->cut2);
     else if (ch <= 0) snprintf(err, errlen, "prefill chunk is 0");
     else if (c->cut1 % ch == 0 || c->cut2 % ch == 0) snprintf(err, errlen, "cuts %d and %d must not be multiples of the prefill chunk %d", c->cut1, c->cut2, ch);
-    else return 0;
+    else if ((c->only & QS_ONLY_RT) &&
+             !(QS_RT_SMALL_END <= rt.a && rt.a < c->n0 && c->n0 < rt.b && rt.b < rt.n)) {
+        snprintf(err, errlen, "RT cuts a %d, b %d need %d <= a < N0 %d < b < N %d: raise --n0 or --decode",
+                 rt.a, rt.b, QS_RT_SMALL_END, c->n0, rt.n);
+    } else return 0;
     return 1;
 }
 
@@ -627,9 +667,10 @@ static void qs_usage(const char *argv0) {
     fprintf(stderr,
             "usage: %s -m QWEN_GGUF --out DIR [options]\n"
             "       %s --self-check\n"
+            "  --only LIST        tests to run, of T5,T6,T7,RT (default all; T6 brings T5)\n"
             "  --ctx N            session context (default %d)\n"
-            "  --n0 N             T5 prefill tokens, not a multiple of 4 (default %d)\n"
-            "  --decode N         T5 MTP decode tokens (default %d)\n"
+            "  --n0 N             T5 and RT prefill tokens, not a multiple of 4 (default %d)\n"
+            "  --decode N         T5 and RT MTP decode tokens (default %d)\n"
             "  --n1 N             T7 prefill tokens, not a multiple of 4 (default %d)\n"
             "  --cut1 N --cut2 N  T7 S2 cuts (default %d, %d)\n"
             "  --continue N       greedy continuation tokens (default %d)\n"
@@ -650,6 +691,32 @@ static bool qs_parse_int(const char *s, int *out) {
     return true;
 }
 
+/* A comma list of test names into QS_ONLY_* bits; an empty or unknown name
+ * is an error. */
+static int qs_parse_only(const char *list, unsigned *out) {
+    static const struct { const char *name; unsigned bit; } tests[] = {
+        {"T5", QS_ONLY_T5}, {"T6", QS_ONLY_T6}, {"T7", QS_ONLY_T7}, {"RT", QS_ONLY_RT},
+    };
+    unsigned mask = 0;
+    for (const char *p = list;;) {
+        const size_t len = strcspn(p, ",");
+        bool known = false;
+        for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+            if (strlen(tests[i].name) == len && !strncmp(p, tests[i].name, len)) {
+                mask |= tests[i].bit;
+                known = true;
+            }
+        }
+        if (!known) return 1;
+        p += len;
+        if (!*p) break;
+        p++;
+    }
+    if (mask & QS_ONLY_T6) mask |= QS_ONLY_T5;   /* T6 replays from T5's payloads */
+    *out = mask;
+    return 0;
+}
+
 static int qs_parse_args(int argc, char **argv, qs_config *c) {
     *c = qs_defaults;
     for (int i = 1; i < argc; i++) {
@@ -666,6 +733,13 @@ static int qs_parse_args(int argc, char **argv, qs_config *c) {
         if (!strcmp(a, "-m") || !strcmp(a, "--model")) { c->model = argv[++i]; continue; }
         if (!strcmp(a, "--out")) { c->out_dir = argv[++i]; continue; }
         if (!strcmp(a, "--prompt")) { c->prompt_path = argv[++i]; continue; }
+        if (!strcmp(a, "--only")) {
+            if (qs_parse_only(argv[++i], &c->only)) {
+                fprintf(stderr, "--only %s: expected a comma list of T5, T6, T7, RT\n", argv[i]);
+                return 2;
+            }
+            continue;
+        }
         if (!strcmp(a, "--ctx")) int_dst = &c->ctx;
         else if (!strcmp(a, "--n0")) int_dst = &c->n0;
         else if (!strcmp(a, "--decode")) int_dst = &c->m;
@@ -721,7 +795,7 @@ typedef struct {
     ds4_engine *e;
     const ds4_tokens *prompt;   /* max(N0, N1) rendered tokens */
     uint32_t chunk;             /* the session's prefill chunk */
-    int files;                  /* payloads written so far */
+    int files;                  /* payloads and blobs saved so far */
     uint64_t bytes;
 } qs_run;
 
@@ -740,29 +814,65 @@ static int qs_sync_prefix(ds4_session *s, const ds4_tokens *all, int n, char *er
     return 0;
 }
 
-/* Saves to OUT/NAME.  O_EXCL: a result is never overwritten.  On failure a
- * partial file may remain; the driver deletes nothing. */
-static int qs_save(qs_run *x, ds4_session *s, const char *name, char *path, size_t path_len,
-                   char *err, size_t errlen) {
-    char inner[384] = {0};
-    const uint64_t expect = ds4_session_payload_bytes(s);
-    snprintf(path, path_len, "%s/%s", x->cfg->out_dir, name);
-    if (expect == 0) {
-        snprintf(err, errlen, "ds4_session_payload_bytes is 0 before %s (rewound, or position != tokens)", name);
-        return 1;
+typedef enum { QS_SAVE_FULL, QS_SAVE_ROWS, QS_SAVE_HEAD } qs_save_kind;
+
+static const char *const qs_save_size_fn[] = {
+    "ds4_session_payload_bytes", "ds4_session_rows_bytes", "ds4_session_head_bytes",
+};
+
+static ds4_row_cursor qs_cursor(int pos) { return (ds4_row_cursor){(uint32_t)pos}; }
+
+/* What the engine promises a save of KIND will write. */
+static uint64_t qs_save_expect(ds4_session *s, qs_save_kind kind, int from, int to) {
+    switch (kind) {
+    case QS_SAVE_FULL: return ds4_session_payload_bytes(s);
+    case QS_SAVE_ROWS: return ds4_session_rows_bytes(s, qs_cursor(from), qs_cursor(to));
+    case QS_SAVE_HEAD: return ds4_session_head_bytes(s);
     }
+    return 0;
+}
+
+static int qs_save_write(ds4_session *s, FILE *fp, qs_save_kind kind, int from, int to,
+                         char *err, size_t errlen) {
+    switch (kind) {
+    case QS_SAVE_FULL: return ds4_session_save_payload(s, fp, err, errlen);
+    case QS_SAVE_ROWS: return ds4_session_save_rows(s, fp, qs_cursor(from), qs_cursor(to), err, errlen);
+    case QS_SAVE_HEAD: return ds4_session_save_head(s, fp, err, errlen);
+    }
+    return 1;
+}
+
+/* A new file for writing.  O_EXCL: a result is never overwritten. */
+static FILE *qs_create(const char *path, char *err, size_t errlen) {
     const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (fd < 0) {
         snprintf(err, errlen, "create %s: %s", path, strerror(errno));
-        return 1;
+        return NULL;
     }
     FILE *fp = fdopen(fd, "wb");
     if (!fp) {
         snprintf(err, errlen, "fdopen %s: %s", path, strerror(errno));
         close(fd);
+    }
+    return fp;
+}
+
+/* Saves a full payload, rows [from, to) or the head to OUT/NAME, and fails
+ * unless the file is as long as the engine said.  On failure a partial file
+ * may remain; the driver deletes nothing. */
+static int qs_save_as(qs_run *x, ds4_session *s, qs_save_kind kind, int from, int to, const char *name,
+                      char *path, size_t path_len, char *err, size_t errlen) {
+    char inner[384] = {0};
+    const uint64_t expect = qs_save_expect(s, kind, from, to);
+    snprintf(path, path_len, "%s/%s", x->cfg->out_dir, name);
+    if (expect == 0) {
+        snprintf(err, errlen, "%s is 0 before %s (rewound, position != tokens, or no split)",
+                 qs_save_size_fn[kind], name);
         return 1;
     }
-    int rc = ds4_session_save_payload(s, fp, inner, sizeof(inner));
+    FILE *fp = qs_create(path, err, errlen);
+    if (!fp) return 1;
+    int rc = qs_save_write(s, fp, kind, from, to, inner, sizeof(inner));
     if (fclose(fp) != 0 && rc == 0) {
         snprintf(inner, sizeof(inner), "close: %s", strerror(errno));
         rc = 1;
@@ -774,14 +884,73 @@ static int qs_save(qs_run *x, ds4_session *s, const char *name, char *path, size
     struct stat st;
     memset(&st, 0, sizeof(st));
     if (stat(path, &st) != 0 || (uint64_t)st.st_size != expect) {
-        snprintf(err, errlen, "%s has %lld bytes, ds4_session_payload_bytes promised %" PRIu64,
-                 path, (long long)st.st_size, expect);
+        snprintf(err, errlen, "%s has %lld bytes, %s promised %" PRIu64,
+                 path, (long long)st.st_size, qs_save_size_fn[kind], expect);
         return 1;
     }
     x->files++;
     x->bytes += expect;
-    printf("  saved %s: %.1f MiB, rows %d\n", path, (double)expect / QS_MIB, ds4_session_pos(s));
+    if (kind == QS_SAVE_ROWS) {
+        printf("  saved %s: %.1f MiB, rows %d..%d\n", path, (double)expect / QS_MIB, from, to);
+    } else {
+        printf("  saved %s: %.1f MiB, %s at %d\n", path, (double)expect / QS_MIB,
+               kind == QS_SAVE_HEAD ? "head" : "rows", ds4_session_pos(s));
+    }
     return 0;
+}
+
+static int qs_save(qs_run *x, ds4_session *s, const char *name, char *path, size_t path_len,
+                   char *err, size_t errlen) {
+    return qs_save_as(x, s, QS_SAVE_FULL, 0, 0, name, path, path_len, err, errlen);
+}
+
+/* Opens a blob for a load and gives its file size as the blob length, as a
+ * store would. */
+static FILE *qs_open_blob(const char *path, uint64_t *bytes, char *err, size_t errlen) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        snprintf(err, errlen, "open %s: %s", path, strerror(errno));
+        return NULL;
+    }
+    if (qs_file_bytes(fp, bytes, err, errlen)) {
+        fclose(fp);
+        return NULL;
+    }
+    return fp;
+}
+
+/* ds4_session_load_rows of PATH as rows [from, to), with the file size plus
+ * EXTRA as the blob length. */
+static int qs_try_rows(ds4_session *s, const char *path, int from, int to, int extra,
+                       char *err, size_t errlen) {
+    char inner[384] = {0};
+    uint64_t bytes = 0;
+    FILE *fp = qs_open_blob(path, &bytes, inner, sizeof(inner));
+    int rc = 1;
+    if (fp) {
+        rc = ds4_session_load_rows(s, fp, qs_cursor(from), qs_cursor(to), (uint64_t)((int64_t)bytes + extra),
+                                   inner, sizeof(inner));
+        fclose(fp);
+    }
+    if (rc != 0) snprintf(err, errlen, "rows %s: %s", path, inner);
+    return rc;
+}
+
+/* ds4_session_load_head of PATH with the first N of TOKENS. */
+static int qs_try_head(ds4_session *s, const char *path, const ds4_tokens *tokens, int n,
+                       char *err, size_t errlen) {
+    char inner[384] = {0};
+    uint64_t bytes = 0;
+    FILE *fp = NULL;
+    int rc = 1;
+    if (n < 0 || n > tokens->len) snprintf(inner, sizeof(inner), "%d tokens asked, %d held", n, tokens->len);
+    else fp = qs_open_blob(path, &bytes, inner, sizeof(inner));
+    if (fp) {
+        rc = ds4_session_load_head(s, fp, bytes, tokens->v, (uint32_t)n, inner, sizeof(inner));
+        fclose(fp);
+    }
+    if (rc != 0) snprintf(err, errlen, "head %s: %s", path, inner);
+    return rc;
 }
 
 static int qs_load(ds4_session *s, const char *path, int expect_rows, char *err, size_t errlen) {
@@ -821,21 +990,26 @@ static void qs_session_close(ds4_session **s) {
     *s = NULL;
 }
 
+/* N greedy tokens by plain eval (no MTP). */
+static int qs_greedy(ds4_session *s, int n, int *out, char *err, size_t errlen) {
+    for (int i = 0; i < n; i++) {
+        out[i] = ds4_session_argmax(s);
+        if (out[i] < 0) {
+            snprintf(err, errlen, "argmax failed at continuation token %d", i);
+            return 1;
+        }
+        if (ds4_session_eval(s, out[i], err, errlen) != 0) return 1;
+    }
+    return 0;
+}
+
 /* Fresh session: load PATH, then N greedy tokens by plain eval (no MTP). */
 static int qs_continue(qs_run *x, const char *path, int rows, int n, int *out, char *err, size_t errlen) {
     ds4_session *s = NULL;
     const double t0 = now_sec();
     int rc = qs_session_open(x, &s, err, errlen);
     if (rc == 0) rc = qs_load(s, path, rows, err, errlen);
-    for (int i = 0; rc == 0 && i < n; i++) {
-        out[i] = ds4_session_argmax(s);
-        if (out[i] < 0) {
-            snprintf(err, errlen, "argmax failed at continuation token %d", i);
-            rc = 1;
-        } else if (ds4_session_eval(s, out[i], err, errlen) != 0) {
-            rc = 1;
-        }
-    }
+    if (rc == 0) rc = qs_greedy(s, n, out, err, errlen);
     qs_session_close(&s);
     if (rc == 0) printf("  continued %s by %d tokens: %.1f s\n", path, n, now_sec() - t0);
     return rc;
@@ -1122,6 +1296,385 @@ fail:
     qs_finish(r, t0);
 }
 
+/* ------------------------------------------------------------------- RT */
+
+typedef struct {
+    char rows_early[PATH_MAX];   /* rows [0,a) saved at a */
+    char head_a[PATH_MAX];
+    char small[2][PATH_MAX];     /* rows [0,5) and [4,9), saved at a */
+    char small_cut[PATH_MAX];    /* the first half of small[0] */
+    char f1[PATH_MAX];
+    char rows[3][PATH_MAX];      /* rows [0,a) [a,b) [b,n), saved at n */
+    char head_n[PATH_MAX];
+    char f2[PATH_MAX], f3[PATH_MAX];
+} qs_rt_files;
+
+/* Saves to rt_rows_FROM_TO_atPOS.bin, rt_head_atPOS.bin or rt_TAG_nPOS.bin. */
+static int qs_rt_save(qs_run *x, ds4_session *s, qs_save_kind kind, int from, int to, const char *tag,
+                      char *path, char *err, size_t errlen) {
+    char name[96];
+    const int pos = ds4_session_pos(s);
+    if (kind == QS_SAVE_ROWS) snprintf(name, sizeof(name), "rt_rows_%d_%d_at%d.bin", from, to, pos);
+    else if (kind == QS_SAVE_HEAD) snprintf(name, sizeof(name), "rt_head_at%d.bin", pos);
+    else snprintf(name, sizeof(name), "rt_%s_n%d.bin", tag, pos);
+    return qs_save_as(x, s, kind, from, to, name, path, PATH_MAX, err, errlen);
+}
+
+/* The session is valid at POS and its row cursor says so. */
+static int qs_expect_cursor(ds4_session *s, int pos, char *err, size_t errlen) {
+    ds4_row_cursor c = {0};
+    if (!ds4_session_checkpoint_valid(s) || ds4_session_pos(s) != pos ||
+        ds4_session_row_cursor(s, &c) != 0 || c.pos != (uint32_t)pos) {
+        snprintf(err, errlen, "expected a valid session with row cursor %d: valid %d, position %d, cursor %u",
+                 pos, ds4_session_checkpoint_valid(s), ds4_session_pos(s), c.pos);
+        return 1;
+    }
+    return 0;
+}
+
+/* A save of rows [from, to) outside the session is refused and changes
+ * nothing. */
+static int qs_expect_save_refused(ds4_session *s, int from, int to, char *err, size_t errlen) {
+    char inner[384] = {0};
+    const int pos = ds4_session_pos(s);
+    FILE *fp = tmpfile();
+    if (!fp) {
+        snprintf(err, errlen, "tmpfile: %s", strerror(errno));
+        return 1;
+    }
+    const int rc = ds4_session_save_rows(s, fp, qs_cursor(from), qs_cursor(to), inner, sizeof(inner));
+    fclose(fp);
+    if (rc == 0 || !strstr(inner, "outside the session")) {
+        snprintf(err, errlen, "save of rows %d..%d at position %d: %s", from, to, pos,
+                 rc == 0 ? "accepted" : inner);
+        return 1;
+    }
+    if (from > to && ds4_session_rows_bytes(s, qs_cursor(from), qs_cursor(to)) != 0) {
+        snprintf(err, errlen, "ds4_session_rows_bytes(%d, %d) is not 0", from, to);
+        return 1;
+    }
+    printf("  refused save of rows %d..%d at %d: %s\n", from, to, pos, inner);
+    return qs_expect_cursor(s, pos, err, errlen);
+}
+
+/* Begins a row load and loads rows [bounds[i], bounds[i+1]) from PATHS[i]
+ * for i < N; every step must succeed. */
+static int qs_begin_rows(ds4_session *s, const char *const *paths, const int *bounds, int n,
+                         char *err, size_t errlen) {
+    char inner[384] = {0};
+    if (ds4_session_load_rows_begin(s, inner, sizeof(inner)) != 0) {
+        snprintf(err, errlen, "load_rows_begin: %s", inner);
+        return 1;
+    }
+    for (int i = 0; i < n; i++) {
+        if (qs_try_rows(s, paths[i], bounds[i], bounds[i + 1], 0, err, errlen)) return 1;
+    }
+    return 0;
+}
+
+/* A refused load: RC is nonzero, GOT names WANT, and the session is left
+ * invalid at position 0 with no row load open. */
+static int qs_expect_refused(ds4_session *s, const char *what, int rc, const char *got, const char *want,
+                             const char *small, char *err, size_t errlen) {
+    char again[512] = {0};
+    ds4_row_cursor c = {0};
+    if (rc == 0) {
+        snprintf(err, errlen, "%s was accepted", what);
+        return 1;
+    }
+    if (!strstr(got, want)) {
+        snprintf(err, errlen, "%s failed with \"%s\", expected \"%s\"", what, got, want);
+        return 1;
+    }
+    if (ds4_session_checkpoint_valid(s) || ds4_session_pos(s) != 0 || ds4_session_row_cursor(s, &c) == 0) {
+        snprintf(err, errlen, "%s left the session valid, or at position %d", what, ds4_session_pos(s));
+        return 1;
+    }
+    if (qs_try_rows(s, small, 0, QS_RT_SMALL_ROWS, 0, again, sizeof(again)) == 0 ||
+        !strstr(again, "not begun")) {
+        snprintf(err, errlen, "%s left the row load open (%s)", what, again[0] ? again : "rows accepted");
+        return 1;
+    }
+    printf("  refused %s: %s\n", what, got);
+    return 0;
+}
+
+/* Whole-file byte compare.  *at is the first differing offset, or the
+ * shorter length when only the sizes differ. */
+static int qs_files_equal(const char *pa, const char *pb, bool *equal, uint64_t *at, char *err, size_t errlen) {
+    FILE *fa = fopen(pa, "rb"), *fb = fopen(pb, "rb");
+    uint8_t *ba = xmalloc(QS_IO_CHUNK), *bb = xmalloc(QS_IO_CHUNK);
+    uint64_t na = 0, nb = 0, off = 0;
+    int rc = 1;
+    if (!fa || !fb) {
+        snprintf(err, errlen, "open %s: %s", fa ? pb : pa, strerror(errno));
+        goto done;
+    }
+    if (qs_file_bytes(fa, &na, err, errlen) || qs_file_bytes(fb, &nb, err, errlen)) goto done;
+    *equal = na == nb;
+    *at = na < nb ? na : nb;
+    while (off < *at) {
+        const size_t k = *at - off > QS_IO_CHUNK ? QS_IO_CHUNK : (size_t)(*at - off);
+        if (fread(ba, 1, k, fa) != k || fread(bb, 1, k, fb) != k) {
+            snprintf(err, errlen, "short read comparing %s and %s", pa, pb);
+            goto done;
+        }
+        if (memcmp(ba, bb, k) != 0) {
+            size_t i = 0;
+            while (ba[i] == bb[i]) i++;
+            *equal = false;
+            *at = off + i;
+            break;
+        }
+        off += k;
+    }
+    rc = 0;
+done:
+    if (fa) fclose(fa);
+    if (fb) fclose(fb);
+    free(ba);
+    free(bb);
+    return rc;
+}
+
+/* The first BYTES of SRC as a new file DST. */
+static int qs_copy_prefix(const char *src, const char *dst, uint64_t bytes, char *err, size_t errlen) {
+    FILE *in = fopen(src, "rb");
+    uint8_t *buf = xmalloc((size_t)bytes + 1u);
+    int rc = 1;
+    if (!in) snprintf(err, errlen, "open %s: %s", src, strerror(errno));
+    else if (fread(buf, 1, (size_t)bytes, in) != (size_t)bytes) snprintf(err, errlen, "short read of %s", src);
+    else {
+        FILE *out = qs_create(dst, err, errlen);
+        if (out) {
+            rc = fwrite(buf, 1, (size_t)bytes, out) != (size_t)bytes;
+            if (fclose(out) != 0) rc = 1;
+            if (rc) snprintf(err, errlen, "write %s: %s", dst, strerror(errno));
+        }
+    }
+    if (in) fclose(in);
+    free(buf);
+    return rc;
+}
+
+/* Two identity calls agree; prints its first bytes. */
+static int qs_rt_identity(ds4_engine *e, char *err, size_t errlen) {
+    uint8_t a[32], b[32];
+    char inner[384] = {0};
+    if (ds4_engine_state_identity(e, a, inner, sizeof(inner)) != 0 ||
+        ds4_engine_state_identity(e, b, inner, sizeof(inner)) != 0) {
+        snprintf(err, errlen, "ds4_engine_state_identity: %s", inner);
+        return 1;
+    }
+    if (memcmp(a, b, sizeof(a)) != 0) {
+        snprintf(err, errlen, "two ds4_engine_state_identity calls differ");
+        return 1;
+    }
+    printf("  state identity ");
+    for (int i = 0; i < 8; i++) printf("%02x", a[i]);
+    printf("... (stable across calls)\n");
+    return 0;
+}
+
+/* S1: rows [0,a), head(a) and the small blobs at a; the decode to n; then
+ * F1, the three row blobs and head(n).  TOKENS gets S1's n tokens. */
+static int qs_rt_source(qs_run *x, const qs_rt_cuts *cut, qs_rt_files *f, ds4_tokens *tokens,
+                        char *err, size_t errlen) {
+    ds4_session *s = NULL;
+    qs_decode_stats st;
+    const int bounds[4] = {0, cut->a, cut->b, cut->n};
+    const double t = now_sec();
+    int rc = 1;
+    if (qs_session_open(x, &s, err, errlen)) return 1;
+    if (!ds4_session_row_split_supported(s)) {
+        snprintf(err, errlen, "ds4_session_row_split_supported is false for a Qwen3.8 GPU session");
+        goto done;
+    }
+    if (qs_sync_prefix(s, x->prompt, cut->a, err, errlen) ||
+        qs_expect_cursor(s, cut->a, err, errlen) ||
+        qs_rt_save(x, s, QS_SAVE_ROWS, 0, cut->a, NULL, f->rows_early, err, errlen) ||
+        qs_rt_save(x, s, QS_SAVE_HEAD, 0, 0, NULL, f->head_a, err, errlen) ||
+        qs_rt_save(x, s, QS_SAVE_ROWS, 0, QS_RT_SMALL_ROWS, NULL, f->small[0], err, errlen) ||
+        qs_rt_save(x, s, QS_SAVE_ROWS, QS_RT_SMALL_FROM, QS_RT_SMALL_END, NULL, f->small[1], err, errlen) ||
+        qs_expect_save_refused(s, cut->a, cut->a + 1, err, errlen) ||
+        qs_expect_save_refused(s, QS_RT_SMALL_ROWS, QS_RT_SMALL_FROM, err, errlen) ||
+        qs_sync_prefix(s, x->prompt, x->cfg->n0, err, errlen) ||
+        qs_decode(x, s, cut->n, &st, err, errlen)) {
+        goto done;
+    }
+    printf("  S1: sync %d, sync %d, MTP decode to %d (%d verify cycles): %.1f s\n",
+           cut->a, x->cfg->n0, cut->n, st.verified, now_sec() - t);
+    ds4_tokens_copy(tokens, ds4_session_tokens(s));
+    if (qs_rt_save(x, s, QS_SAVE_FULL, 0, 0, "F1", f->f1, err, errlen)) goto done;
+    for (int i = 0; i < 3; i++) {
+        if (qs_rt_save(x, s, QS_SAVE_ROWS, bounds[i], bounds[i + 1], NULL, f->rows[i], err, errlen)) goto done;
+    }
+    rc = qs_rt_save(x, s, QS_SAVE_HEAD, 0, 0, NULL, f->head_n, err, errlen);
+done:
+    qs_session_close(&s);
+    return rc;
+}
+
+/* S2: the three row blobs and head(n) into S, F2, then CONT greedy tokens. */
+static int qs_rt_split_load(qs_run *x, const qs_rt_cuts *cut, qs_rt_files *f, const ds4_tokens *tokens,
+                            ds4_session *s, int *cont, char *err, size_t errlen) {
+    const char *const rows[3] = {f->rows[0], f->rows[1], f->rows[2]};
+    const int bounds[4] = {0, cut->a, cut->b, cut->n};
+    const double t = now_sec();
+    if (qs_begin_rows(s, rows, bounds, 3, err, errlen) ||
+        qs_try_head(s, f->head_n, tokens, cut->n, err, errlen) ||
+        qs_expect_cursor(s, cut->n, err, errlen)) {
+        return 1;
+    }
+    printf("  S2: split load of %d rows: %.1f s\n", cut->n, now_sec() - t);
+    if (qs_rt_save(x, s, QS_SAVE_FULL, 0, 0, "F2", f->f2, err, errlen) ||
+        qs_greedy(s, x->cfg->cont, cont, err, errlen)) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Bad loads into S: each is refused and leaves S invalid with no load open. */
+static int qs_rt_negatives(qs_run *x, const qs_rt_cuts *cut, qs_rt_files *f, const ds4_tokens *tokens,
+                           ds4_session *s, char *err, size_t errlen) {
+    const char *const rows[3] = {f->rows[0], f->rows[1], f->rows[2]};
+    const int bounds[4] = {0, cut->a, cut->b, cut->n};
+    const char *small = f->small[0];
+    char got[512] = {0};
+    uint64_t small_bytes = 0;
+    FILE *fp = qs_open_blob(small, &small_bytes, err, errlen);
+    if (!fp) return 1;
+    fclose(fp);
+    const int cut_bytes = (int)(small_bytes / 2u);
+    snprintf(f->small_cut, sizeof(f->small_cut), "%s/rt_rows_0_%d_cut.bin", x->cfg->out_dir, QS_RT_SMALL_ROWS);
+    if (qs_copy_prefix(small, f->small_cut, (uint64_t)cut_bytes, err, errlen)) return 1;
+    int rc;
+
+    rc = qs_try_rows(s, small, 0, QS_RT_SMALL_ROWS, 0, got, sizeof(got));
+    if (qs_expect_refused(s, "rows without a begin", rc, got, "not begun", small, err, errlen)) return 1;
+
+    if (qs_begin_rows(s, rows, bounds, 0, err, errlen)) return 1;
+    rc = qs_try_rows(s, small, 0, QS_RT_SMALL_ROWS, -1, got, sizeof(got));
+    if (qs_expect_refused(s, "a row blob length one byte short", rc, got, "does not match rows", small, err, errlen)) {
+        return 1;
+    }
+    if (qs_begin_rows(s, rows, bounds, 0, err, errlen)) return 1;
+    rc = qs_try_rows(s, f->small_cut, 0, QS_RT_SMALL_ROWS, (int)small_bytes - cut_bytes, got, sizeof(got));
+    if (qs_expect_refused(s, "a truncated row blob", rc, got, "failed to read", small, err, errlen)) return 1;
+
+    if (qs_begin_rows(s, rows, bounds, 0, err, errlen)) return 1;
+    rc = qs_try_rows(s, f->small[1], 0, QS_RT_SMALL_ROWS, 0, got, sizeof(got));
+    if (qs_expect_refused(s, "a blob of other rows", rc, got, "holds rows", small, err, errlen)) return 1;
+
+    if (qs_begin_rows(s, rows, bounds, 1, err, errlen)) return 1;
+    rc = qs_try_rows(s, rows[2], cut->b, cut->n, 0, got, sizeof(got));
+    if (qs_expect_refused(s, "rows out of order", rc, got, "expects rows from", small, err, errlen)) return 1;
+
+    if (qs_begin_rows(s, rows, bounds, 3, err, errlen)) return 1;
+    rc = qs_try_head(s, f->head_n, tokens, cut->n - 1, got, sizeof(got));
+    if (qs_expect_refused(s, "a head with one token too few", rc, got, "head load has", small, err, errlen)) {
+        return 1;
+    }
+    if (qs_begin_rows(s, rows, bounds, 1, err, errlen)) return 1;
+    rc = qs_try_head(s, f->head_n, tokens, cut->a, got, sizeof(got));
+    return qs_expect_refused(s, "a head of another position", rc, got, "head blob is for position", small,
+                             err, errlen);
+}
+
+/* S3: rows [0,a) saved at n, head(a), then a sync to n: F3. */
+static int qs_rt_replay(qs_run *x, const qs_rt_cuts *cut, qs_rt_files *f, const ds4_tokens *tokens,
+                        char *err, size_t errlen) {
+    ds4_session *s = NULL;
+    const char *const rows[1] = {f->rows[0]};
+    const int bounds[2] = {0, cut->a};
+    const double t = now_sec();
+    int rc = qs_session_open(x, &s, err, errlen);
+    if (rc == 0) rc = qs_begin_rows(s, rows, bounds, 1, err, errlen);
+    if (rc == 0) rc = qs_try_head(s, f->head_a, tokens, cut->a, err, errlen);
+    if (rc == 0) rc = qs_expect_cursor(s, cut->a, err, errlen);
+    if (rc == 0) rc = qs_sync_prefix(s, tokens, cut->n, err, errlen);
+    if (rc == 0) rc = qs_rt_save(x, s, QS_SAVE_FULL, 0, 0, "F3", f->f3, err, errlen);
+    qs_session_close(&s);
+    if (rc == 0) printf("  S3: split load of %d rows, replay %d: %.1f s\n", cut->a, cut->n - cut->a, now_sec() - t);
+    return rc;
+}
+
+/* The hard checks on the saved files: rows [0,a) are the same bytes at a
+ * and at n, F2 equals F1 outside the MTP block, and F2 has no MTP rows. */
+static int qs_rt_judge(const qs_rt_files *f, char *err, size_t errlen) {
+    bool same = false;
+    uint64_t at = 0;
+    qs_state_diff d;
+    qs_payload p = {0};
+    if (qs_files_equal(f->rows_early, f->rows[0], &same, &at, err, errlen)) return 1;
+    if (!same) {
+        snprintf(err, errlen, "%s and %s differ at byte %" PRIu64, f->rows_early, f->rows[0], at);
+        return 1;
+    }
+    printf("  rows [0,a) at a and at n: byte-equal\n  F1 vs F2\n");
+    if (qs_compare_paths(f->f1, f->f2, true, stdout, &d, err, errlen)) return 1;
+    if (!d.all_equal) {
+        snprintf(err, errlen, "F2 differs from F1 outside the MTP block (max rel %.3g)", d.max_rel);
+        return 1;
+    }
+    if (qs_payload_open(f->f2, &p, err, errlen)) return 1;
+    const uint32_t mtp_rows = p.l.mtp_rows;
+    qs_payload_close(&p);
+    if (mtp_rows != 0) {
+        snprintf(err, errlen, "F2 has %u MTP rows after a split load, expected 0", mtp_rows);
+        return 1;
+    }
+    return 0;
+}
+
+static void qs_test_rt(qs_run *x, qs_result *r) {
+    const qs_config *c = x->cfg;
+    const double t0 = now_sec();
+    const qs_rt_cuts cut = qs_rt_cuts_for(c);
+    char err[512] = {0};
+    qs_rt_files *f = xcalloc(1, sizeof(*f));
+    int *from_f1 = xcalloc((size_t)c->cont, sizeof(int)), *from_s2 = xcalloc((size_t)c->cont, sizeof(int));
+    ds4_tokens tokens = {0};
+    ds4_session *s = NULL;
+    qs_state_diff d3 = {0};
+    *r = (qs_result){.name = "RT", .verdict = QS_FAIL};
+    printf("\nRT row and head blobs round-trip a session\n");
+    printf("  a %d, N0 %d, b %d, n %d\n", cut.a, c->n0, cut.b, cut.n);
+    if (qs_rt_identity(x->e, err, sizeof(err)) ||
+        qs_rt_source(x, &cut, f, &tokens, err, sizeof(err)) ||
+        qs_session_open(x, &s, err, sizeof(err)) ||
+        qs_rt_split_load(x, &cut, f, &tokens, s, from_s2, err, sizeof(err)) ||
+        qs_rt_negatives(x, &cut, f, &tokens, s, err, sizeof(err))) {
+        goto fail;
+    }
+    qs_session_close(&s);
+    if (qs_rt_replay(x, &cut, f, &tokens, err, sizeof(err)) ||
+        qs_rt_judge(f, err, sizeof(err))) {
+        goto fail;
+    }
+    printf("  F1 vs F3\n");
+    if (qs_compare_paths(f->f1, f->f3, c->verbose, stdout, &d3, err, sizeof(err)) ||
+        qs_continue(x, f->f1, cut.n, c->cont, from_f1, err, sizeof(err))) {
+        goto fail;
+    }
+    const int match = qs_leading_match(from_f1, from_s2, c->cont);
+    r->verdict = QS_PASS;
+    snprintf(r->note, sizeof(r->note),
+             "F2 = F1 outside MTP; greedy from F1 and S2 identical for %d/%d; F3 %s (max rel %.3g, argmax %s)",
+             match, c->cont, d3.all_equal ? "byte-equal" : "close", d3.max_rel, d3.argmax_match ? "same" : "differs");
+    printf("  verdict: %s\n", r->note);
+    goto done;
+fail:
+    qs_session_close(&s);
+    qs_fail(r, err);
+done:
+    ds4_tokens_free(&tokens);
+    free(from_f1);
+    free(from_s2);
+    free(f);
+    qs_finish(r, t0);
+}
+
 /* ------------------------------------------------------------------ run */
 
 static int qs_prepare_out_dir(const char *dir, char *err, size_t errlen) {
@@ -1249,7 +1802,7 @@ static int qs_run_all(const qs_config *c) {
     int exit_code = 1;
     ds4_tokens prompt = {0};
     qs_t5_out t5 = {0};
-    qs_result res[3] = {{0}};
+    qs_result res[4] = {{0}};
     qs_run x = {.cfg = c, .e = e, .prompt = &prompt};
     if (!ds4_engine_is_qwen4(e) || ds4_engine_mtp_draft_tokens(e) < 2) {
         fprintf(stderr, "needs a Qwen3.8 model with its MTP block on a GPU backend\n");
@@ -1269,18 +1822,20 @@ static int qs_run_all(const qs_config *c) {
         goto done;
     }
     const double t_tests = now_sec();
-    qs_test5(&x, &t5, &res[0]);
-    qs_test6(&x, &t5, &res[1]);
-    qs_test7(&x, &res[2]);
+    int n_res = 0;
+    if (c->only & QS_ONLY_T5) qs_test5(&x, &t5, &res[n_res++]);
+    if (c->only & QS_ONLY_T6) qs_test6(&x, &t5, &res[n_res++]);
+    if (c->only & QS_ONLY_T7) qs_test7(&x, &res[n_res++]);
+    if (c->only & QS_ONLY_RT) qs_test_rt(&x, &res[n_res++]);
     printf("\nsummary (tests %.1f s after model load)\n", now_sec() - t_tests);
     printf("  %-4s %-7s %8s  %s\n", "test", "verdict", "seconds", "note");
     exit_code = 0;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < n_res; i++) {
         printf("  %-4s %-7s %8.1f  %s\n", res[i].name, qs_verdict_names[res[i].verdict],
                res[i].seconds, res[i].note);
         if (res[i].verdict == QS_FAIL) exit_code = 1;
     }
-    printf("  files: %d payloads, %.2f GiB in %s (kept)\n", x.files,
+    printf("  files: %d saved, %.2f GiB in %s (kept)\n", x.files,
            (double)x.bytes / (QS_MIB * 1024.0), c->out_dir);
 done:
     ds4_tokens_free(&t5.b_tokens);
@@ -1638,21 +2193,286 @@ static void qs_check_config(int *f) {
     qs_expect(f, qs_validate(&c, 8192, err, sizeof(err)) != 0, "N1 + continuation must fit the context");
     c = qs_defaults; c.cont = 0;
     qs_expect(f, qs_validate(&c, 8192, err, sizeof(err)) != 0, "an empty continuation is refused");
+    const qs_rt_cuts rt = qs_rt_cuts_for(&qs_defaults);
+    qs_expect(f, rt.a == 4001 && rt.b == 6303 && rt.n == 6602, "default RT cuts are 4001, 6303, 6602");
+    c = qs_defaults; c.n0 = 7;
+    qs_expect(f, qs_validate(&c, 8192, err, sizeof(err)) != 0, "RT refuses an N0 too short for its cuts");
+    c.only = QS_ONLY_T5 | QS_ONLY_T6 | QS_ONLY_T7;
+    qs_expect(f, qs_validate(&c, 8192, err, sizeof(err)) == 0, "that N0 is valid when RT does not run");
+    unsigned only = 0;
+    qs_expect(f, qs_parse_only("T5,T6,T7,RT", &only) == 0 && only == QS_ONLY_ALL, "--only of all four tests");
+    qs_expect(f, qs_parse_only("RT", &only) == 0 && only == QS_ONLY_RT, "--only RT");
+    qs_expect(f, qs_parse_only("T6", &only) == 0 && only == (QS_ONLY_T5 | QS_ONLY_T6), "--only T6 brings T5");
+    qs_expect(f, qs_parse_only("T8", &only) != 0 && qs_parse_only("", &only) != 0 &&
+                 qs_parse_only("RT,", &only) != 0 && qs_parse_only("R", &only) != 0,
+              "--only refuses unknown and empty names");
+}
+
+/* The split's blob sizes against the payload parser, which follows the full
+ * save region by region: a full save at n holds exactly the rows blob of
+ * [0,n) and the head blob, less their headers, plus tokens and the MTP
+ * block.  TOKEN, BLOCK and HEAD are literal sizes of this shape. */
+static void qs_check_split_shape(int *f, uint64_t token, uint64_t block, uint64_t head, const char *shape) {
+    static const uint32_t rows[] = {6002, 6603, 1, 4, 0, 23};
+    char what[200];
+    snprintf(what, sizeof(what), "%s: token row %" PRIu64 ", block %" PRIu64 ", head blob %" PRIu64 " bytes",
+             shape, token, block, head);
+    qs_expect(f, qwen4_split_token_bytes() == token && qwen4_split_block_bytes() == block &&
+                 qwen4_head_blob_bytes() == head, what);
+    snprintf(what, sizeof(what), "%s: headers of 40 and 36 bytes", shape);
+    qs_expect(f, qwen4_rows_header_bytes() == 40 && qwen4_rows_blob_bytes(0, 0) == 40 &&
+                 qwen4_head_host_bytes() == 36 + (uint64_t)DS4_N_VOCAB * 4u + 32u + 4u, what);
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const uint32_t n = rows[i];
+        qs_layout l;
+        uint64_t row_sum = 0, head_sum = 0;
+        qs_layout_build(n, 0, &l);
+        for (int k = 0; k < l.n; k++) {
+            if (l.r[k].cls == QS_ROW && l.r[k].kind != QS_TOKENS) row_sum += l.r[k].bytes;
+            if (l.r[k].cls == QS_HEAD) head_sum += l.r[k].bytes;
+        }
+        const uint64_t row_body = qwen4_rows_blob_bytes(0, n) - 40u, head_body = qwen4_head_blob_bytes() - 36u;
+        snprintf(what, sizeof(what), "%s: rows [0,%u) body %" PRIu64 " = parser ROW regions %" PRIu64
+                 ", head body %" PRIu64 " = HEAD regions %" PRIu64, shape, n, row_body, row_sum, head_body, head_sum);
+        qs_expect(f, row_body == row_sum && head_body == head_sum, what);
+        snprintf(what, sizeof(what), "%s: a full save of %u rows is the two blob bodies + header, tokens, MTP count",
+                 shape, n);
+        qs_expect(f, l.total == (uint64_t)QS_HEADER_BYTES + 4u * n + 4u + row_body + head_body, what);
+    }
+    snprintf(what, sizeof(what), "%s: rows [0,4001) + [4001,6303) + [6303,6602) = [0,6602) + 2 headers", shape);
+    qs_expect(f, qwen4_rows_blob_bytes(0, 4001) + qwen4_rows_blob_bytes(4001, 6303) +
+                 qwen4_rows_blob_bytes(6303, 6602) == qwen4_rows_blob_bytes(0, 6602) + 80u, what);
+    snprintf(what, sizeof(what), "%s: rows [5,4) have no size", shape);
+    qs_expect(f, qwen4_rows_blob_bytes(5, 4) == 0, what);
+}
+
+/* Block ranges, every 0 <= a <= b <= n <= 40: [0,a) [a,b) [b,n) hold n/4
+ * blocks between them, a range starts at the blocks before it, and a range
+ * holds block k exactly when k's last row 4k+3 is in it. */
+static void qs_check_blocks(int *f) {
+    int bad = 0;
+    for (uint32_t n = 0; n <= 40; n++) {
+        for (uint32_t a = 0; a <= n; a++) {
+            for (uint32_t b = a; b <= n; b++) {
+                if (qwen4_split_block_count(0, a) + qwen4_split_block_count(a, b) +
+                    qwen4_split_block_count(b, n) != n / 4u ||
+                    qwen4_split_block_first(a) != qwen4_split_block_count(0, a)) {
+                    bad++;
+                }
+                const uint32_t first = qwen4_split_block_first(a), count = qwen4_split_block_count(a, b);
+                for (uint32_t k = 0; k <= n / 4u + 1u; k++) {
+                    const bool held = first <= k && k < first + count;
+                    if (held != (a <= 4u * k + 3u && 4u * k + 3u < b)) bad++;
+                }
+            }
+        }
+    }
+    char what[160];
+    snprintf(what, sizeof(what), "block ranges compose and hold complete blocks only (%d bad cases)", bad);
+    qs_expect(f, bad == 0, what);
+}
+
+/* N little-endian u32 FIELDS, cut to their first KEEP bytes, in a rewound
+ * temporary file. */
+static FILE *qs_u32_file(const uint32_t *fields, uint32_t n, size_t keep) {
+    uint8_t raw[4u * DS4_QWEN4_ROWS_U32_FIELDS];
+    if (n > DS4_QWEN4_ROWS_U32_FIELDS || keep > 4u * n) return NULL;
+    for (uint32_t i = 0; i < n; i++) payload_put_u32(raw + 4u * i, fields[i]);
+    FILE *fp = tmpfile();
+    if (fp && (fwrite(raw, 1, keep, fp) != keep || fseek(fp, 0, SEEK_SET) != 0)) {
+        fclose(fp);
+        fp = NULL;
+    }
+    return fp;
+}
+
+/* qwen4_split_write_header writes exactly the shape fields and RANGE. */
+static bool qs_writer_matches(uint32_t magic, const uint32_t *range, uint32_t n_range) {
+    uint32_t want[DS4_QWEN4_ROWS_U32_FIELDS];
+    uint8_t got[4u * DS4_QWEN4_ROWS_U32_FIELDS + 1u], expect[4u * DS4_QWEN4_ROWS_U32_FIELDS];
+    char err[128];
+    const uint32_t n = DS4_QWEN4_SPLIT_SHAPE_U32 + n_range;
+    qwen4_split_shape(want, magic);
+    for (uint32_t i = 0; i < n_range; i++) want[DS4_QWEN4_SPLIT_SHAPE_U32 + i] = range[i];
+    for (uint32_t i = 0; i < n; i++) payload_put_u32(expect + 4u * i, want[i]);
+    FILE *fp = tmpfile();
+    if (!fp) return false;
+    const bool ok = qwen4_split_write_header(fp, magic, range, n_range, err, sizeof(err)) == 0 &&
+                    fseek(fp, 0, SEEK_SET) == 0 && fread(got, 1, sizeof(got), fp) == 4u * n &&
+                    memcmp(got, expect, 4u * n) == 0;
+    fclose(fp);
+    return ok;
+}
+
+typedef enum { QS_READ_ROWS, QS_READ_HEAD } qs_read_kind;
+
+/* Reads the first KEEP bytes of N FIELDS back as the header of rows
+ * [from, to), or of the head at FROM, in a blob of BYTES.  0 on success,
+ * when *left is the length after the header; else ERR says why. */
+static int qs_read_split_header(qs_read_kind kind, const uint32_t *fields, uint32_t n, size_t keep,
+                                uint32_t from, uint32_t to, uint64_t bytes, uint64_t *left,
+                                char *err, size_t errlen) {
+    FILE *fp = qs_u32_file(fields, n, keep);
+    err[0] = '\0';
+    if (!fp) {
+        snprintf(err, errlen, "tmpfile failed");
+        return 1;
+    }
+    *left = bytes;
+    const int rc = kind == QS_READ_ROWS ? qwen4_rows_read_header(fp, from, to, bytes, left, err, errlen)
+                                        : qwen4_head_read_header(fp, from, bytes, left, err, errlen);
+    fclose(fp);
+    return rc;
+}
+
+/* The read is refused and the error names WANT. */
+static void qs_expect_header_refused(int *f, qs_read_kind kind, const uint32_t *fields, uint32_t n, size_t keep,
+                                     uint32_t from, uint32_t to, uint64_t bytes, const char *want,
+                                     const char *what) {
+    char err[256], line[400];
+    uint64_t left = 0;
+    const int rc = qs_read_split_header(kind, fields, n, keep, from, to, bytes, &left, err, sizeof(err));
+    snprintf(line, sizeof(line), "%s is refused with \"%s\" (got rc %d, \"%s\")", what, want, rc, err);
+    qs_expect(f, rc != 0 && strstr(err, want) != NULL, line);
+}
+
+/* Blob headers on synthetic files: each field, the length, the range or
+ * position, the kind and the shape are checked. */
+static void qs_check_split_headers(int *f) {
+    static const char *const field_error[DS4_QWEN4_ROWS_U32_FIELDS] = {
+        "not a Qwen3.8 state blob of this kind", "unsupported Qwen3.8 state blob version",
+        "different model family or shape", "different model family or shape", "different model family or shape",
+        "different model family or shape", "different model family or shape", "different model family or shape",
+        "holds rows", "holds rows",
+    };
+    const ds4_shape saved = g_ds4_shape;
+    uint32_t rows[DS4_QWEN4_ROWS_U32_FIELDS], head[DS4_QWEN4_HEAD_U32_FIELDS], mini[DS4_QWEN4_ROWS_U32_FIELDS];
+    const uint32_t range[2] = {5, 13}, pos = 7;
+    char err[256], what[160];
+    uint64_t left = 0;
+    g_ds4_shape = DS4_SHAPE_QWEN4_MINI;
+    qwen4_split_shape(mini, DS4_QWEN4_ROWS_MAGIC);
+    mini[8] = range[0];
+    mini[9] = range[1];
+    g_ds4_shape = DS4_SHAPE_QWEN4_EXP;
+    qwen4_split_shape(rows, DS4_QWEN4_ROWS_MAGIC);
+    rows[8] = range[0];
+    rows[9] = range[1];
+    qwen4_split_shape(head, DS4_QWEN4_HEAD_MAGIC);
+    head[8] = pos;
+    const uint64_t rb = qwen4_rows_blob_bytes(range[0], range[1]), hb = qwen4_head_blob_bytes();
+
+    qs_expect(f, qs_writer_matches(DS4_QWEN4_ROWS_MAGIC, range, 2) && qs_writer_matches(DS4_QWEN4_HEAD_MAGIC, &pos, 1),
+              "the header writer writes the shape fields, then the range or position");
+    qs_expect(f, qs_read_split_header(QS_READ_ROWS, rows, 10, 40, 5, 13, rb, &left, err, sizeof(err)) == 0 &&
+                 left == rb - 40u, "a rows header [5,13) reads back and leaves the body length");
+    for (uint32_t i = 0; i < DS4_QWEN4_ROWS_U32_FIELDS; i++) {
+        uint32_t bad[DS4_QWEN4_ROWS_U32_FIELDS];
+        memcpy(bad, rows, sizeof(bad));
+        bad[i] ^= 1u;
+        snprintf(what, sizeof(what), "rows header field %u changed", i);
+        qs_expect_header_refused(f, QS_READ_ROWS, bad, 10, 40, 5, 13, rb, field_error[i], what);
+    }
+    qs_expect_header_refused(f, QS_READ_ROWS, rows, 10, 40, 5, 13, rb - 1u, "does not match rows", "rows length - 1");
+    qs_expect_header_refused(f, QS_READ_ROWS, rows, 10, 40, 5, 13, rb + 1u, "does not match rows", "rows length + 1");
+    qs_expect_header_refused(f, QS_READ_ROWS, rows, 10, 40, 13, 5, rb, "does not match rows", "rows [13,5)");
+    qs_expect_header_refused(f, QS_READ_ROWS, rows, 10, 39, 5, 13, rb, "failed to read", "a cut rows header");
+    qs_expect_header_refused(f, QS_READ_ROWS, head, 9, 36, 7, 7, qwen4_rows_blob_bytes(7, 7),
+                             "of this kind", "a head header read as rows");
+    qs_expect(f, memcmp(mini + 3, rows + 3, 5 * sizeof(uint32_t)) != 0, "the two shapes differ in a header field");
+    qs_expect_header_refused(f, QS_READ_ROWS, mini, 10, 40, 5, 13, rb, "different model family or shape",
+                             "a mini rows header read by the Flash shape");
+
+    qs_expect(f, qs_read_split_header(QS_READ_HEAD, head, 9, 36, pos, 0, hb, &left, err, sizeof(err)) == 0 &&
+                 left == hb - 36u, "a head header at 7 reads back and leaves the body length");
+    qs_expect_header_refused(f, QS_READ_HEAD, head, 9, 36, pos + 1u, 0, hb, "is for position 7, not 8",
+                             "a head of another position");
+    qs_expect_header_refused(f, QS_READ_HEAD, head, 9, 36, pos, 0, hb + 1u, "head blob of", "head length + 1");
+    qs_expect_header_refused(f, QS_READ_HEAD, head, 9, 35, pos, 0, hb, "failed to read", "a cut head header");
+    qs_expect_header_refused(f, QS_READ_HEAD, rows, 10, 40, 5, 0, hb, "of this kind", "a rows header read as a head");
+    g_ds4_shape = saved;
+}
+
+static void qs_sha256_hex(const void *data, size_t n, size_t step, char hex[65]) {
+    ds4_sha256 sha;
+    uint8_t out[32];
+    const uint8_t *p = data;
+    ds4_sha256_init(&sha);
+    for (size_t at = 0; at < n; at += step) ds4_sha256_update(&sha, p + at, n - at < step ? n - at : step);
+    ds4_sha256_final(&sha, out);
+    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", out[i]);
+}
+
+/* FIPS 180-4 test vectors, whole and in odd-sized updates. */
+static void qs_check_sha256(int *f) {
+    static const struct { const char *msg, *hex; } vectors[] = {
+        {"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+        {"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+        {"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"},
+    };
+    static const char *const million_a = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+    static const size_t short_steps[] = {1, 3, 64};
+    static const size_t steps[] = {1, 3, 63, 64, 65, 1000000};
+    char hex[65], what[160];
+    for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+        for (size_t k = 0; k < sizeof(short_steps) / sizeof(short_steps[0]); k++) {
+            qs_sha256_hex(vectors[i].msg, strlen(vectors[i].msg), short_steps[k], hex);
+            snprintf(what, sizeof(what), "SHA-256 of \"%.8s...\" in updates of %zu", vectors[i].msg, short_steps[k]);
+            qs_expect(f, strcmp(hex, vectors[i].hex) == 0, what);
+        }
+    }
+    char *a = xmalloc(1000000);
+    memset(a, 'a', 1000000);
+    for (size_t k = 0; k < sizeof(steps) / sizeof(steps[0]); k++) {
+        qs_sha256_hex(a, 1000000, steps[k], hex);
+        snprintf(what, sizeof(what), "SHA-256 of a million 'a' in updates of %zu", steps[k]);
+        qs_expect(f, strcmp(hex, million_a) == 0, what);
+    }
+    free(a);
+}
+
+/* With no supported session every split call errors and changes nothing. */
+static void qs_check_unsupported(int *f) {
+    char err[256] = {0};
+    uint8_t id[32];
+    ds4_row_cursor c = {0};
+    const ds4_row_cursor from = {0}, to = {4};
+    int rc = 0;
+    qs_expect(f, !ds4_session_row_split_supported(NULL) && ds4_session_row_cursor(NULL, &c) != 0 &&
+                 ds4_session_rows_bytes(NULL, from, to) == 0 && ds4_session_head_bytes(NULL) == 0 &&
+                 ds4_session_row_bytes_per_token(NULL) == 0,
+              "no session: no split, no cursor, no sizes");
+    rc += ds4_session_save_rows(NULL, NULL, from, to, err, sizeof(err)) == 1 && !strcmp(err, DS4_ROW_SPLIT_UNSUPPORTED);
+    rc += ds4_session_save_head(NULL, NULL, err, sizeof(err)) == 1 && !strcmp(err, DS4_ROW_SPLIT_UNSUPPORTED);
+    rc += ds4_session_load_rows_begin(NULL, err, sizeof(err)) == 1 && !strcmp(err, DS4_ROW_SPLIT_UNSUPPORTED);
+    rc += ds4_session_load_rows(NULL, NULL, from, to, 0, err, sizeof(err)) == 1 &&
+          !strcmp(err, DS4_ROW_SPLIT_UNSUPPORTED);
+    rc += ds4_session_load_head(NULL, NULL, 0, NULL, 0, err, sizeof(err)) == 1 &&
+          !strcmp(err, DS4_ROW_SPLIT_UNSUPPORTED);
+    qs_expect(f, rc == 5, "no session: each save and load errors as unsupported");
+    qs_expect(f, ds4_engine_state_identity(NULL, id, err, sizeof(err)) != 0, "no engine: no state identity");
 }
 
 static int qs_self_check(void) {
     int failures = 0;
     g_ds4_shape = DS4_SHAPE_QWEN4_EXP;
     qs_check_layout_shape(&failures, qs_exp_total, 36, 12, "Qwen3.8 Flash");
+    qs_check_split_shape(&failures, 16 + 12 * 2560, 12 * 256,
+                         36 + 993280 + 36 * (3145728 + 122880) + 368640 + 32 + 4, "Qwen3.8 Flash");
     g_ds4_shape = DS4_SHAPE_QWEN4_MINI;
     qs_check_layout_shape(&failures, qs_mini_total, 6, 2, "Qwen3.8 mini");
+    qs_check_split_shape(&failures, 16 + 2 * 384, 2 * 64, 36 + 993280 + 6 * (24576 + 3840) + 9216 + 32 + 4,
+                         "Qwen3.8 mini");
+    qs_check_blocks(&failures);
+    qs_check_split_headers(&failures);
+    qs_check_sha256(&failures);
+    qs_check_unsupported(&failures);
     qs_check_parse_failures(&failures);
     qs_check_prefix(&failures);
     qs_check_states(&failures);
     qs_check_config(&failures);
-#ifdef DS4_HAS_QWEN4_GPU
     qs_expect(&failures, QS_PAYLOAD_TAG == DS4_QWEN4_PAYLOAD_TAG, "family tag matches the engine's");
-#endif
     printf("self-check %s: %d failure%s (%s build)\n", failures ? "FAILED" : "OK", failures,
            failures == 1 ? "" : "s", QS_GPU_BUILD ? "GPU" : "CPU-only");
     return failures ? 1 : 0;
