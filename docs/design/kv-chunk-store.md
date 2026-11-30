@@ -434,7 +434,8 @@ No maintainer comment exists on any of these threads.
    engine, and "head" also means an attention head.
 3. The size of the tool-call map for a long prefix.
 4. The MTP predictor's rows for prefilled spans can hold old content
-   today, because a reset does not clear the tensors.
+   today, because a reset does not clear the tensors. The split load
+   zeroes them (phase 1). The full load and a plain sync still do not.
 
 ## Phases
 
@@ -452,21 +453,94 @@ patch (`kilogram/metrics`) goes on top of it: the store keeps
 
 Other families come later, one engine change each.
 
+## Phase 1: the engine split for Qwen
+
+Decisions:
+
+1. Two blob kinds, each with its own fixed header of u32 fields: magic,
+   version 1, the family tag, then the five shape fields that the
+   payload load checks (embd × hc, layers, head dim, indexer head dim,
+   vocab).
+   - Rows (`DSVR`): then `from`, `to`. Body: per attention layer except
+     the MTP layer, K, V and indexer rows `[from, to)` and block keys
+     `[from/4, to/4)`. Then position rows `[from, to)`.
+   - Head (`DSVH`): then `pos`. Body: logits, the GDN state and conv
+     history of each linear layer, PLE history, n-gram context, mrope
+     delta. No token ids: the caller passes them to the load.
+2. Sizes are arithmetic on the shape (`qwen4_rows_blob_bytes`,
+   `qwen4_head_blob_bytes`). A load accepts only the exact size.
+3. A save of rows needs `from <= to <= position`. A save of the head is
+   at the position only. Both refuse what the full save refuses, and a
+   session with vision state.
+4. The load runs begin, then row ranges contiguous from 0, then the
+   head. Begin resets the graph and zeroes the MTP layer's K, V,
+   indexer and block-key tensors. Any failure resets the graph and
+   invalidates the session.
+5. MTP rows are zeroed, not proved unread: the predictor at `idx`
+   attends MTP rows `[0, idx + T)` whatever `mtp_pos` says.
+6. The state identity is SHA-256 over the format versions, the model
+   variant, the routed quant bits, the GGUF header bytes, the rope
+   table (YaRN changes K), and the steering scales and vectors.
+7. SHA-256 moves to `ds4_sha256.h`, header-only, so no link line
+   changes.
+8. The full payload path is not changed. Both paths share the size and
+   tensor span helpers.
+
+```
+begin ──► rows [0,a) ──► rows [a,b) ──► ... ──► head(n, tokens 0..n) ──► valid at n
+  │            │               │                       │
+  └────────────┴── any error ──┴───────────────────────┴──► reset + invalidated
+```
+
 ## Status
 
 Done:
 
-- Phase 0 (5723324): `tests/test_qwen_state_split.c` runs tests 5 to 7.
-  `make test-qwen-state-split` builds it on ROCm and runs its
-  self-check. With `QWEN_STATE_SPLIT_MODEL` and `QWEN_STATE_SPLIT_OUT`
-  set, it also runs the model tests. The CPU build and the self-check
-  pass. The GPU run has not been done yet.
+- Phase 0 (7035928): `tests/test_qwen_state_split.c` runs tests 5 to 7.
+  The GPU run of 2026-11-30 is under "Tests".
+- Phase 1, engine (6b7177b, 0fc9a5a): SHA-256 in `ds4_sha256.h`, and
+  the row and head split in `ds4.c` with its API in `ds4.h`.
+- Phase 1, tests (76da5b4): the driver's RT test and `--only`. Its
+  self-check covers sizes, block ranges, headers and SHA-256 without a
+  GPU. `make test-rocm` now runs that self-check.
+- `kilogram/check --full` passes on 76da5b4. The CPU build and the
+  self-check pass on each commit. The GPU build of the driver is
+  compiled by the check, but RT has not run on a GPU.
 
 Next:
 
-1. Run the driver on the ROCm host. Record the T5 verdict and the T6
-   and T7 sizes of difference here.
-2. Then phase 1.
+1. Run RT on the ROCm host. It loads the model, then runs about as long
+   as T5 and T6 together:
+   `./tests/test_qwen_state_split -m <gguf> --out <new dir> --only RT`.
+   Then run all four tests once without `--only`. Record the RT verdict
+   and the F1 against F3 difference under "Tests".
+2. Then phase 2, the store.
+
+Decisions in phase 1 (see "Phase 1" for the format):
+
+1. MTP rows are zeroed by begin (open point 4 is closed for split
+   loads). A full load still restores them.
+2. The split load also clears the image checkpoints and the MTP draft
+   state. The full load keeps them.
+3. The head does not hash its tokens. The load checks only their count.
+   The store binds a head to its chain.
+4. A blob does not carry the state identity. The store keeps one
+   directory per identity.
+5. The identity reads the steering file at call time. A live change of
+   the steering scale does not invalidate saved state, so the server
+   must compute the identity again after one.
+6. The GGUF header is in the identity, the tensor data is not. Two
+   files with the same header and other weights get the same identity.
+7. Unsupported sessions get an error and do not change. A supported
+   session that gets a row load without a begin is invalidated, as for
+   any load failure.
+
+Open questions:
+
+1. Does `kilogram/check` need a context filter? The build context sends
+   every file except `.git`. A local CPU build left `.o` files in the
+   tree, and the incremental check copied them into its object cache
+   (`ds4-strix-halo`). See the phase 1 report.
 
 Findings from the driver work:
 
