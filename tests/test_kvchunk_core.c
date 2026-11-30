@@ -4,9 +4,13 @@
  * SHA-256.  Test 8 runs random operations against an in-memory model of the
  * KV directory and checks every property against that model, not against
  * the module's own view.  Test 9 drives each kind of token-list change.
+ * Tests 8b to 8d add what test 8 cannot reach: a hostile directory (bad
+ * links in any order, duplicate hashes and text keys, a clock that breaks
+ * rule 6), reclaim over such a directory, and commits without the touch.
  *
- *   test_kvchunk_core                    unit tests, test 9, test 8 (fixed seeds)
- *   test_kvchunk_core --seed N --iters N test 8 with one seed */
+ *   test_kvchunk_core                    unit tests, 8b-8d, test 9, test 8 (fixed seeds)
+ *   test_kvchunk_core --seed N --iters N test 8 with one seed
+ *   test_kvchunk_core --hostile-only     tests 8b to 8d alone */
 
 #include "ds4_kvchunk.h"
 
@@ -2205,18 +2209,650 @@ out:
     w_free(&w);
 }
 
+/* What the hostile tests reached, over all seeds (checked in run_hostile). */
+static size_t hostile_multi, hostile_rule6_runs, hostile_victims, hostile_stranded, hostile_head_victims;
+
+/* ---- test 8b: a hostile directory ----
+ *
+ * The random world of test 8 writes only files a correct store writes.  This
+ * world adds the chunks of a random forest in any order, with every kind of
+ * bad link (wrong start, wrong cursor, a parent of a different end, a
+ * parent that is the root or the chunk itself, an empty range, a short file,
+ * a same-named chunk of other content, a foreign file), several chunks with
+ * one text key, and last-use times that break rule 6.  A plain reference of
+ * rules I1, I2, I3 and I6 says what each call must return and what a lookup
+ * must offer; the module is never asked what it thinks. */
+
+typedef struct {
+    ds4_kvchunk_chunk c;
+    ds4_kvchunk_head h;
+} href;
+
+typedef struct {
+    uint64_t s;
+    href r[96];
+    size_t n;
+} hforest;
+
+static uint64_t hr(hforest *f) {
+    f->s ^= f->s >> 12;
+    f->s ^= f->s << 25;
+    f->s ^= f->s >> 27;
+    return f->s * 0x2545F4914F6CDD1Dull;
+}
+
+static uint32_t hn(hforest *f, uint32_t n) { return (uint32_t)((hr(f) >> 11) % n); }
+
+static href *h_find(hforest *f, const ds4_kvchunk_hash *h) {
+    for (size_t i = 0; i < f->n; i++) {
+        if (heq(&f->r[i].c.hash, h)) return &f->r[i];
+    }
+    return NULL;
+}
+
+static href *h_readable(hforest *f, const ds4_kvchunk_hash *h) {
+    href *r = h_find(f, h);
+    return r && !r->c.foreign ? r : NULL;
+}
+
+static bool h_link(const ds4_kvchunk_chunk *p, const ds4_kvchunk_chunk *c) {
+    return p->end == c->start && !memcmp(&p->end_cursor, &c->start_cursor, sizeof(p->end_cursor));
+}
+
+static bool h_same(const ds4_kvchunk_chunk *a, const ds4_kvchunk_chunk *b) {
+    return a->foreign == b->foreign && heq(&a->parent, &b->parent) && a->start == b->start &&
+           a->end == b->end && !memcmp(&a->start_cursor, &b->start_cursor, sizeof(a->start_cursor)) &&
+           !memcmp(&a->end_cursor, &b->end_cursor, sizeof(a->end_cursor)) &&
+           a->has_text_key == b->has_text_key && a->text_len == b->text_len &&
+           heq(&a->text_hash, &b->text_hash) && a->bytes == b->bytes;
+}
+
+/* What add must return (rules 1 and 2), from the header alone. */
+static ds4_kvchunk_status h_expect(hforest *f, const ds4_kvchunk_chunk *c, uint64_t declared) {
+    if (!c->foreign && c->bytes != declared) return DS4_KVCHUNK_ERR_SHORT_FILE;
+    href *old = h_find(f, &c->hash);
+    if (old) return h_same(&old->c, c) ? OK : DS4_KVCHUNK_ERR_DUPLICATE;
+    if (c->foreign) return OK;
+    ds4_kvchunk_hash root = root_h();
+    if (c->end <= c->start || heq(&c->parent, &c->hash) ||
+        (c->start > 0 && heq(&c->parent, &root))) {
+        return DS4_KVCHUNK_ERR_RANGE;
+    }
+    href *p = h_readable(f, &c->parent);
+    if (p && !h_link(&p->c, c)) return DS4_KVCHUNK_ERR_PARENT_MISMATCH;
+    for (size_t i = 0; i < f->n; i++) {
+        if (!f->r[i].c.foreign && heq(&f->r[i].c.parent, &c->hash) && !h_link(c, &f->r[i].c)) {
+            return DS4_KVCHUNK_ERR_PARENT_MISMATCH;
+        }
+    }
+    return OK;
+}
+
+/* A chain is complete when each link back to a start-0 chunk of this root is
+ * a readable chunk (I3). */
+static bool h_complete(hforest *f, const ds4_kvchunk_hash *leaf) {
+    ds4_kvchunk_hash root = root_h();
+    const ds4_kvchunk_hash *h = leaf;
+    const ds4_kvchunk_chunk *below = NULL;
+    for (size_t steps = 0; steps <= f->n; steps++) {
+        href *r = h_readable(f, h);
+        if (!r || (below && !h_link(&r->c, below))) return false;
+        if (r->c.start == 0) return heq(&r->c.parent, &root);
+        below = &r->c;
+        h = &r->c.parent;
+    }
+    return false;
+}
+
+static uint32_t h_head_end(hforest *f, const ds4_kvchunk_hash *leaf) {
+    const ds4_kvchunk_hash *h = leaf;
+    for (size_t steps = 0; steps <= f->n; steps++) {
+        href *r = h_readable(f, h);
+        if (!r) return 0;
+        if (r->h.present && !r->h.foreign) return r->c.end;
+        if (r->c.start == 0) return 0;
+        h = &r->c.parent;
+    }
+    return 0;
+}
+
+/* Rule 6 on the reference: a readable parent older than a readable child. */
+static bool h_rule6_broken(hforest *f) {
+    for (size_t i = 0; i < f->n; i++) {
+        const href *c = &f->r[i];
+        if (c->c.foreign) continue;
+        href *p = h_readable(f, &c->c.parent);
+        if (p && p->c.last_use < c->c.last_use) return true;
+    }
+    return false;
+}
+
+#define H_NODES 40
+
+static void test_hostile_index(uint64_t seed) {
+    hforest f;
+    memset(&f, 0, sizeof(f));
+    f.s = seed * 0x9E3779B97F4A7C15ull + 99;
+    for (int i = 0; i < 6; i++) hr(&f);
+    const bool violate = hn(&f, 3) == 0;            /* a clock that breaks rule 6 */
+    hostile_rule6_runs += violate;
+    ds4_kvchunk *kc = mkkc();
+    ds4_kvchunk_hash root = root_h();
+    /* The forest: node i's parent is the root or an earlier node. */
+    ds4_kvchunk_chunk node[H_NODES + 1];
+    for (int i = 1; i <= H_NODES; i++) {
+        int par = hn(&f, 4) == 0 ? 0 : (int)hn(&f, (uint32_t)i);
+        uint32_t start = par ? node[par].end : 0;
+        uint32_t end = start + 1 + (uint32_t)(i % 4);
+        ds4_kvchunk_hash ph = par ? node[par].hash : root;
+        const uint64_t key_len = hn(&f, 4) == 0 ? 0 : 3 + 2 * (uint64_t)hn(&f, 3);
+        node[i] = mk((uint64_t)i + 5000, ph, start, end, key_len, 0);
+        if (key_len) node[i].text_hash = skey(key_len, (int)hn(&f, 2));
+        node[i].last_use = violate ? 1000 + hn(&f, 9000) : 9000 - 4 * (uint64_t)start - (uint64_t)(i % 4);
+    }
+    size_t counts[3] = {0, 0, 0};
+    for (int round = 0; round < 3; round++) {
+        int order[H_NODES];
+        for (int i = 0; i < H_NODES; i++) order[i] = i + 1;
+        for (int i = H_NODES - 1; i > 0; i--) {
+            int j = (int)hn(&f, (uint32_t)i + 1), t = order[i];
+            order[i] = order[j];
+            order[j] = t;
+        }
+        for (int k = 0; k < H_NODES; k++) {
+            ds4_kvchunk_chunk c = node[order[k]];
+            uint64_t declared = c.bytes;
+            /* One fault at a time, mostly in the first round. */
+            unsigned fault = round == 0 ? hn(&f, 14) : (hn(&f, 8) == 0 ? hn(&f, 14) : 0);
+            switch (fault) {
+            case 1: c.start += 1; c.start_cursor = cur(c.start); break;
+            case 2: c.start_cursor = cur(c.start + 9); break;
+            case 3: c.end_cursor = cur(c.end + 9); break;
+            case 4: c.end += 1; c.end_cursor = cur(c.end); break;
+            case 5: c.parent = root; break;
+            case 6: c.parent = c.hash; break;
+            case 7: c.end = c.start; c.end_cursor = c.start_cursor; break;
+            case 8: declared = c.bytes + 1; break;
+            case 9: c.foreign = true; c.has_text_key = false; c.text_len = 0;
+                    memset(&c.text_hash, 0, sizeof(c.text_hash)); break;
+            case 10: c.has_text_key = true; c.text_len = 77; c.text_hash = skey(77, 0); break;
+            case 11: c.bytes += 10; declared = c.bytes; break;                /* other size */
+            default: break;
+            }
+            if (c.foreign) {
+                memset(&c.parent, 0, sizeof(c.parent));
+                c.start = c.end = 0;
+                memset(&c.start_cursor, 0, sizeof(c.start_cursor));
+                memset(&c.end_cursor, 0, sizeof(c.end_cursor));
+            }
+            ds4_kvchunk_status want = h_expect(&f, &c, declared);
+            ds4_kvchunk_status got = ds4_kvchunk_add(kc, &c, declared, err, sizeof(err));
+            if (got != want) {
+                fprintf(stderr, "hostile seed %llu: add %s gave %s, wanted %s\n",
+                        (unsigned long long)seed, "node", ds4_kvchunk_status_name(got),
+                        ds4_kvchunk_status_name(want));
+            }
+            CHECK(got == want);
+            counts[got == OK ? 0 : got == DS4_KVCHUNK_ERR_PARENT_MISMATCH ? 1 : 2]++;
+            if (want == OK && !h_find(&f, &c.hash)) f.r[f.n++] = (href){.c = c};
+            /* A rejected add leaves no trace; an accepted one is found. */
+            ds4_kvchunk_entry e;
+            CHECK(ds4_kvchunk_get(kc, &c.hash, &e) == (h_find(&f, &c.hash) != NULL));
+            if (hn(&f, 6) == 0 && f.n) {
+                /* Heads: a readable head is never replaced (I1). */
+                href *r = &f.r[hn(&f, (uint32_t)f.n)];
+                if (!r->c.foreign) {
+                    uint64_t hb = 50 + 10 * hn(&f, 3);
+                    ds4_kvchunk_status hw = r->h.present ? (hb == r->h.bytes ? OK : DS4_KVCHUNK_ERR_DUPLICATE) : OK;
+                    ds4_kvchunk_status hg = head(kc, &r->c.hash, hb, 100 + hn(&f, 50));
+                    CHECK(hg == hw);
+                    if (hg == OK && !r->h.present) r->h = (ds4_kvchunk_head){true, false, hb, 0};
+                    if (hg == OK && r->h.present && !r->h.bytes) r->h.bytes = hb;
+                }
+            }
+            if (hn(&f, 12) == 0 && f.n) {
+                /* A chunk's file is deleted: its children stay and become unreachable. */
+                size_t i = hn(&f, (uint32_t)f.n);
+                ds4_kvchunk_hash h = f.r[i].c.hash;
+                CHECK(ds4_kvchunk_remove(kc, &h) == OK);
+                f.r[i] = f.r[--f.n];
+                CHECK(ds4_kvchunk_remove(kc, &h) == DS4_KVCHUNK_ERR_NOT_FOUND);
+            }
+            /* The check sees exactly a broken rule 6 (I7), and nothing else. */
+            bool ok = ds4_kvchunk_check(kc, err, sizeof(err));
+            if (ok == h_rule6_broken(&f)) fprintf(stderr, "hostile seed %llu: check %d, rule 6 broken %d (%s)\n",
+                                                  (unsigned long long)seed, ok, h_rule6_broken(&f), err);
+            CHECK(ok == !h_rule6_broken(&f));
+        }
+        /* Lookups: every complete chain with an offered key, each once. */
+        for (int q = 0; q < 6; q++) {
+            ds4_kvchunk_text_key keys[8];
+            size_t nk = 1 + hn(&f, 8);
+            for (size_t i = 0; i < nk; i++) {
+                keys[i] = tkey(3 + 2 * (uint64_t)hn(&f, 3), (int)hn(&f, 2));
+                if (hn(&f, 9) == 0) keys[i] = tkey(77, 0);
+            }
+            ds4_kvchunk_candidates cs;
+            ds4_kvchunk_lookup(kc, keys, nk, &cs);
+            size_t want = 0;
+            for (size_t i = 0; i < f.n; i++) {
+                const ds4_kvchunk_chunk *c = &f.r[i].c;
+                bool offered = false;
+                for (size_t k = 0; k < nk; k++) {
+                    offered |= c->has_text_key && c->text_len == keys[k].text_len &&
+                               heq(&c->text_hash, &keys[k].digest);
+                }
+                if (!c->foreign && offered && h_complete(&f, &c->hash)) {
+                    want++;
+                    size_t at = cs.n;
+                    for (size_t j = 0; j < cs.n; j++) {
+                        if (heq(&cs.c[j].path[cs.c[j].n_path - 1], &c->hash)) at = j;
+                    }
+                    CHECK(at < cs.n);
+                    if (at < cs.n) {
+                        CHECK(cs.c[at].match_end == c->end && cs.c[at].text_len == c->text_len);
+                        CHECK(cs.c[at].head_end == h_head_end(&f, &c->hash));
+                        CHECK(heq(&cs.c[at].path[0], &cs.c[at].path[0]) && cs.c[at].n_path >= 1);
+                    }
+                }
+            }
+            CHECK(cs.n == want);                       /* no match without a key or a chain */
+            hostile_multi += cs.n >= 2;
+            for (size_t j = 1; j < cs.n; j++) {        /* best first */
+                CHECK(cs.c[j - 1].head_end > cs.c[j].head_end ||
+                      (cs.c[j - 1].head_end == cs.c[j].head_end &&
+                       cs.c[j - 1].text_len >= cs.c[j].text_len));
+            }
+            for (size_t j = 0; j < cs.n; j++) {        /* a path is a chain of the index */
+                CHECK(cs.c[j].n_path >= 1 && cs.c[j].n_load <= cs.c[j].n_path);
+                CHECK(h_complete(&f, &cs.c[j].path[cs.c[j].n_path - 1]));
+            }
+            ds4_kvchunk_candidates_free(&cs);
+        }
+    }
+    CHECK(counts[0] > 40 && counts[1] > 0 && counts[2] > 0);   /* each kind of answer happened */
+    ds4_kvchunk_free(kc);
+}
+
+/* ---- test 8c: reclaim over a clock that breaks rule 6 ----
+ *
+ * Real chains built by saves, then chunks that a scan could find with a
+ * last-use time newer than their parent's.  The reclaim must still never
+ * take a protected chunk, must take the oldest first and stop at the first
+ * that makes room, and must report each victim that leaves a child behind.
+ * The reference reads the index only through ds4_kvchunk_get. */
+#define R_CHAINS 5
+#define R_MAX 80
+
+typedef struct {
+    ds4_kvchunk_hash h[R_MAX];
+    size_t n;
+} hlist;
+
+static void hl_add(hlist *l, const ds4_kvchunk_hash *h) {
+    for (size_t i = 0; i < l->n; i++) {
+        if (heq(&l->h[i], h)) return;
+    }
+    if (l->n < R_MAX) l->h[l->n++] = *h;
+}
+
+static bool hl_has(const hlist *l, const ds4_kvchunk_hash *h) {
+    for (size_t i = 0; i < l->n; i++) {
+        if (heq(&l->h[i], h)) return true;
+    }
+    return false;
+}
+
+static void test_reclaim_with_broken_rule6(uint64_t seed) {
+    hforest f = {.s = seed * 0xD1B54A32D192ED03ull + 7};
+    for (int i = 0; i < 6; i++) hr(&f);
+    ds4_kvchunk *kc = mkkc();
+    ds4_kvchunk_chain *ch[R_CHAINS];
+    int *tok[R_CHAINS];
+    hlist all = {.n = 0};
+    uint64_t clock = 100;
+    for (int c = 0; c < R_CHAINS; c++) {
+        ch[c] = ds4_kvchunk_chain_new();
+        tok[c] = seq(120, 10000 * (c + 1) + (int)hn(&f, 3));
+        if (c == 1) memcpy(tok[1], tok[0], 40 * sizeof(int));     /* a fork shares a prefix */
+        uint32_t p = 0;
+        for (int k = 0; k < 4; k++) {
+            p += 10 + hn(&f, 15);
+            clock += hn(&f, 4) == 0 ? 0 : hn(&f, 30);
+            CHECK(do_save(kc, ch[c], tok[c], 120, p, hn(&f, 3) != 0, clock, NULL) == OK);
+            for (size_t i = 0; i < ds4_kvchunk_chain_len(ch[c]); i++) {
+                ds4_kvchunk_hash h = ds4_kvchunk_chain_at(ch[c], i).hash;
+                hl_add(&all, &h);
+            }
+        }
+        if (hn(&f, 2)) {
+            ds4_kvchunk_hash tip = tip_of(ch[c]);
+            head(kc, &tip, 40, clock);
+        }
+    }
+    CHECK(ok_check(kc));
+    /* A child that a scan finds newer than its parent: rule 6 is broken. */
+    int broken = 0;
+    for (int c = 0; c < R_CHAINS; c++) {
+        if (hn(&f, 2)) continue;
+        ds4_kvchunk_hash t = tip_of(ch[c]);
+        ds4_kvchunk_entry e;
+        CHECK(ds4_kvchunk_get(kc, &t, &e));
+        const uint32_t base = e.chunk.end;
+        int *ext = seq(base + 6, 10000 * (c + 1));
+        memcpy(ext, tok[c], base * sizeof(int));
+        ds4_kvchunk_chunk kid = real(ext, base, base + 6, &t, e.chunk.last_use + 1 + hn(&f, 50));
+        CHECK(add(kc, &kid) == OK);
+        hl_add(&all, &kid.hash);
+        broken++;
+        free(ext);
+    }
+    CHECK(ds4_kvchunk_check(kc, err, sizeof(err)) == (broken == 0));    /* I7 sees it */
+
+    size_t victims_seen = 0, stranded_seen = 0;
+    for (int round = 0; round < 16; round++) {
+        const ds4_kvchunk_chain *live[R_CHAINS];
+        size_t n_live = 0;
+        for (int c = 0; c < R_CHAINS; c++) {
+            if (hn(&f, 3) == 0) live[n_live++] = ch[c];
+        }
+        /* The pending save: none, or an existing chunk. */
+        ds4_kvchunk_save_plan pend;
+        memset(&pend, 0, sizeof(pend));
+        ds4_kvchunk_save_plan *pp = NULL;
+        ds4_kvchunk_hash pend_hash;
+        if (hn(&f, 3) == 0 && all.n) {
+            pend_hash = all.h[hn(&f, (uint32_t)all.n)];
+            ds4_kvchunk_entry pe;
+            CHECK(ds4_kvchunk_get(kc, &pend_hash, &pe));
+            if (hn(&f, 2)) {
+                pend.kind = EXISTS;
+                pend.hash = pend_hash;
+                pend.parent = pe.chunk.parent;
+                pend.start = pe.chunk.start;
+                pend.end = pe.chunk.end;
+            } else {
+                /* A new chunk on top of pend_hash: its parent's chain is protected. */
+                pend.kind = NEW;
+                pend.hash = hnum(900000 + (uint64_t)round);
+                pend.parent = pend_hash;
+                pend.start = pe.chunk.end;
+                pend.end = pe.chunk.end + 5;
+            }
+            pp = &pend;
+        }
+        ds4_kvchunk_stats st;
+        ds4_kvchunk_stats_get(kc, &st);
+        ds4_kvchunk_budget b = {st.chunk_bytes ? hn(&f, (uint32_t)st.chunk_bytes) : 0,
+                                hn(&f, 3) == 0 ? 0 : 1 + hn(&f, 120), hn(&f, 400), hn(&f, 60)};
+        ds4_kvchunk_reclaim r;
+        ds4_kvchunk_plan_reclaim(kc, &b, live, n_live, pp, &r);
+
+        /* Protected: the live chains, the pending chunk and its ancestors (I10). */
+        hlist prot = {.n = 0};
+        for (size_t i = 0; i < n_live; i++) {
+            for (size_t k = 0; k < ds4_kvchunk_chain_len(live[i]); k++) {
+                ds4_kvchunk_hash h = ds4_kvchunk_chain_at(live[i], k).hash;
+                hl_add(&prot, &h);
+            }
+        }
+        if (pp) {
+            ds4_kvchunk_hash h = pend_hash;   /* the target itself (EXISTS), or its parent (NEW) */
+            for (size_t guard = 0; guard < 40; guard++) {
+                ds4_kvchunk_entry pe;
+                if (!ds4_kvchunk_get(kc, &h, &pe)) break;
+                hl_add(&prot, &h);
+                if (pe.chunk.start == 0) break;
+                h = pe.chunk.parent;
+            }
+        }
+        uint64_t kept = 0;
+        ds4_kvchunk_entry e, u;
+        for (size_t j = 0; j < all.n; j++) {
+            if (hl_has(&prot, &all.h[j]) && ds4_kvchunk_get(kc, &all.h[j], &e)) kept += e.chunk.bytes;
+        }
+        const bool fits_now = st.chunk_bytes + b.incoming_chunk <= b.chunk_budget;
+        CHECK(r.chunks_fit == (fits_now || kept + b.incoming_chunk <= b.chunk_budget));
+
+        hlist gone_chunks = {.n = 0};
+        uint64_t gone = 0, head_gone = 0;
+        for (size_t i = 0; i < r.n; i++) {
+            CHECK(ds4_kvchunk_get(kc, &r.v[i].hash, &e));
+            if (r.v[i].chunk) {
+                CHECK(!hl_has(&prot, &r.v[i].hash));
+                hl_add(&gone_chunks, &r.v[i].hash);
+                gone += e.chunk.bytes;
+                if (e.head.present) head_gone += e.head.bytes;
+            }
+        }
+        for (size_t i = 0; i < r.n; i++) {
+            ds4_kvchunk_get(kc, &r.v[i].hash, &e);
+            if (r.v[i].chunk) continue;
+            CHECK(e.head.present);                                 /* a head victim has a head */
+            CHECK(!pp || pend.kind != EXISTS || !heq(&r.v[i].hash, &pend_hash));   /* not the target's */
+            CHECK(!hl_has(&gone_chunks, &r.v[i].hash));            /* its chunk did not leave too */
+            head_gone += e.head.bytes;
+        }
+        /* The order, and the stop at the first victim that makes room. */
+        const ds4_kvchunk_hash *youngest = NULL;
+        for (size_t i = 0; i < r.n; i++) {
+            if (!r.v[i].chunk) continue;
+            ds4_kvchunk_get(kc, &r.v[i].hash, &e);
+            for (size_t j = 0; j < all.n; j++) {
+                if (hl_has(&gone_chunks, &all.h[j]) || hl_has(&prot, &all.h[j])) continue;
+                if (!ds4_kvchunk_get(kc, &all.h[j], &u)) continue;
+                CHECK(e.chunk.last_use < u.chunk.last_use ||
+                      (e.chunk.last_use == u.chunk.last_use && e.chunk.end >= u.chunk.end));
+            }
+            if (!youngest) {
+                youngest = &r.v[i].hash;
+            } else {
+                ds4_kvchunk_entry y;
+                ds4_kvchunk_get(kc, youngest, &y);
+                if (e.chunk.last_use > y.chunk.last_use ||
+                    (e.chunk.last_use == y.chunk.last_use && e.chunk.end < y.chunk.end)) {
+                    youngest = &r.v[i].hash;
+                }
+            }
+        }
+        if (youngest) {
+            ds4_kvchunk_get(kc, youngest, &e);
+            CHECK(r.chunks_fit && !fits_now);
+            CHECK(st.chunk_bytes - gone + b.incoming_chunk <= b.chunk_budget);   /* it made room */
+            CHECK(st.chunk_bytes - gone + e.chunk.bytes + b.incoming_chunk > b.chunk_budget ||
+                  e.chunk.bytes == 0);                                           /* and stopped */
+        } else {
+            CHECK(!r.chunks_fit || fits_now);
+        }
+        /* Heads: a head of a chunk that leaves goes with it; the pending target's
+         * head is never taken; the rest go oldest first until the new head fits. */
+        uint64_t pend_head = 0, chunk_heads_gone = 0;
+        if (pp && pend.kind == EXISTS && ds4_kvchunk_get(kc, &pend_hash, &e) && e.head.present) {
+            pend_head = e.head.bytes;
+        }
+        for (size_t j = 0; j < all.n; j++) {
+            if (hl_has(&gone_chunks, &all.h[j]) && ds4_kvchunk_get(kc, &all.h[j], &e) && e.head.present) {
+                chunk_heads_gone += e.head.bytes;
+            }
+        }
+        CHECK(r.heads_fit == (st.head_bytes - chunk_heads_gone + b.incoming_head <= b.head_budget ||
+                              pend_head + b.incoming_head <= b.head_budget));
+        if (r.heads_fit) CHECK(st.head_bytes - head_gone + b.incoming_head <= b.head_budget);
+        if (!r.heads_fit) {
+            for (size_t i = 0; i < r.n; i++) CHECK(r.v[i].chunk);      /* no head victims then */
+        }
+        const ds4_kvchunk_hash *young_head = NULL;
+        for (size_t i = 0; i < r.n; i++) {
+            if (r.v[i].chunk) continue;
+            ds4_kvchunk_get(kc, &r.v[i].hash, &e);
+            for (size_t j = 0; j < all.n; j++) {
+                if (hl_has(&gone_chunks, &all.h[j]) || !ds4_kvchunk_get(kc, &all.h[j], &u) ||
+                    !u.head.present) {
+                    continue;
+                }
+                bool is_victim = false;
+                for (size_t k = 0; k < r.n; k++) is_victim |= !r.v[k].chunk && heq(&r.v[k].hash, &all.h[j]);
+                if (is_victim || (pp && pend.kind == EXISTS && heq(&all.h[j], &pend_hash))) continue;
+                CHECK(e.head.last_use < u.head.last_use ||
+                      (e.head.last_use == u.head.last_use && e.chunk.end >= u.chunk.end));
+            }
+            if (!young_head) {
+                young_head = &r.v[i].hash;
+            } else {
+                ds4_kvchunk_entry y;
+                ds4_kvchunk_get(kc, young_head, &y);
+                if (e.head.last_use > y.head.last_use ||
+                    (e.head.last_use == y.head.last_use && e.chunk.end < y.chunk.end)) {
+                    young_head = &r.v[i].hash;
+                }
+            }
+        }
+        if (young_head) {
+            ds4_kvchunk_get(kc, young_head, &e);                     /* and it stopped */
+            CHECK(st.head_bytes - head_gone + e.head.bytes + b.incoming_head > b.head_budget);
+        }
+        /* Stranded: each chunk victim with a child that stays (I7). */
+        size_t stranded = 0;
+        for (size_t i = 0; i < r.n; i++) {
+            if (!r.v[i].chunk) continue;
+            bool left = false;
+            for (size_t j = 0; j < all.n; j++) {
+                if (hl_has(&gone_chunks, &all.h[j]) || !ds4_kvchunk_get(kc, &all.h[j], &u)) continue;
+                left |= heq(&u.chunk.parent, &r.v[i].hash);
+            }
+            stranded += left;
+        }
+        CHECK(r.stranded == stranded);
+        victims_seen += r.n;
+        stranded_seen += stranded;
+        hostile_victims += r.n;
+        hostile_stranded += stranded;
+        for (size_t i = 0; i < r.n; i++) hostile_head_victims += !r.v[i].chunk;
+        ds4_kvchunk_reclaim_free(&r);
+    }
+    if (!broken) CHECK(stranded_seen == 0);          /* rule 6 holds: no victim strands a child */
+    if (seed == 1) CHECK(victims_seen > 0);
+    for (int c = 0; c < R_CHAINS; c++) {
+        ds4_kvchunk_chain_free(ch[c]);
+        free(tok[c]);
+    }
+    ds4_kvchunk_free(kc);
+}
+
+/* ---- test 8d: a commit without the touch ----
+ *
+ * A caller that forgets to touch the parent, or touches it to another clock,
+ * or commits a chunk that already has newer children, gets ERR_CLOCK and
+ * nothing changes (I7).  Any other commit is accepted and records the clock. */
+static void test_commit_without_touch(uint64_t seed) {
+    hforest f = {.s = seed * 0xA24BAED4963EE407ull + 3};
+    for (int i = 0; i < 6; i++) hr(&f);
+    ds4_kvchunk *kc = mkkc();
+    ds4_kvchunk_chain *ch = ds4_kvchunk_chain_new();
+    int *t = seq(200, 3000);
+    uint64_t clock = 1000;
+    size_t errors = 0, accepted = 0;
+    uint32_t lost_end = 0;
+    hlist seen = {.n = 0};
+    for (int step = 0; step < 60; step++) {
+        ds4_kvchunk_save_plan sp;
+        uint32_t tip = ds4_kvchunk_chain_len(ch) ? ds4_kvchunk_chain_at(ch, ds4_kvchunk_chain_len(ch) - 1).end : 0;
+        if (tip >= 190) {
+            ds4_kvchunk_chain_reset(ch);
+            tip = 0;
+        }
+        uint32_t p = tip + 1 + hn(&f, 8);
+        if (lost_end && tip == 0) p = lost_end;
+        lost_end = 0;
+        CHECK(ds4_kvchunk_plan_save(kc, ch, t, 200, p, &sp, err, sizeof(err)) == OK);
+        if (sp.kind != NEW) {
+            CHECK(ds4_kvchunk_commit_save(kc, ch, t, 200, &sp, NULL, 0, err, sizeof(err)) == OK);
+            continue;
+        }
+        uint64_t c = clock + hn(&f, 60) - (hn(&f, 4) == 0 ? 40 : 0);
+        ds4_kvchunk_entry pe;
+        bool have_parent = sp.start > 0 && ds4_kvchunk_get(kc, &sp.parent, &pe);
+        bool touch_first = hn(&f, 2) == 0;
+        if (touch_first) {
+            ds4_kvchunk_touch_list tl;
+            CHECK(ds4_kvchunk_plan_touch_save(kc, &sp, c, &tl) == OK);
+            CHECK(ds4_kvchunk_touch_applied(kc, &tl, tl.n) == OK);
+            c = tl.clock;
+            ds4_kvchunk_touch_list_free(&tl);
+        }
+        ds4_kvchunk_chunk_facts facts = facts_for(t, sp.start, sp.end, hn(&f, 2) != 0);
+        ds4_kvchunk_stats before, after;
+        ds4_kvchunk_stats_get(kc, &before);
+        size_t chain_before = ds4_kvchunk_chain_len(ch);
+        const bool parent_old = have_parent && ds4_kvchunk_get(kc, &sp.parent, &pe) && pe.chunk.last_use < c;
+        /* A chunk saved again below children that a scan found: not older. */
+        uint64_t newest_kid = 0;
+        for (size_t i = 0; i < seen.n; i++) {
+            ds4_kvchunk_entry ke;
+            if (ds4_kvchunk_get(kc, &seen.h[i], &ke) && heq(&ke.chunk.parent, &sp.hash) &&
+                ke.chunk.last_use > newest_kid) {
+                newest_kid = ke.chunk.last_use;
+            }
+        }
+        const bool kid_newer = newest_kid > c;
+        ds4_kvchunk_status st = ds4_kvchunk_commit_save(kc, ch, t, 200, &sp, &facts, c, err, sizeof(err));
+        ds4_kvchunk_stats_get(kc, &after);
+        if (parent_old || kid_newer) {
+            CHECK(st == DS4_KVCHUNK_ERR_CLOCK);                    /* rule 6: touch first */
+            CHECK(after.entries == before.entries && ds4_kvchunk_chain_len(ch) == chain_before);
+            errors++;
+        } else {
+            CHECK(st == OK);
+            CHECK(after.entries == before.entries + 1);
+            ds4_kvchunk_entry ne;
+            CHECK(ds4_kvchunk_get(kc, &sp.hash, &ne) && ne.chunk.last_use == c);
+            accepted++;
+            hl_add(&seen, &sp.hash);
+        }
+        CHECK(ok_check(kc));
+        clock = c;
+        /* The first chunk of the chain is lost, as a scan drops a short file;
+         * the children stay.  The chain is rebuilt up to it, and saved again. */
+        if (ds4_kvchunk_chain_len(ch) >= 2 && hn(&f, 6) == 0) {
+            ds4_kvchunk_hash first = ds4_kvchunk_chain_at(ch, 0).hash;
+            lost_end = ds4_kvchunk_chain_at(ch, 0).end;
+            CHECK(ds4_kvchunk_remove(kc, &first) == OK);
+            ds4_kvchunk_chain_reset(ch);
+            clock -= hn(&f, 50);                                   /* and the clock stepped back */
+        }
+    }
+    CHECK(accepted > 5);
+    if (seed == 1) CHECK(errors > 0);
+    ds4_kvchunk_chain_free(ch);
+    free(t);
+    ds4_kvchunk_free(kc);
+}
+
+static void run_hostile(void) {
+    for (uint64_t s = 1; s <= 200; s++) {
+        test_hostile_index(s);
+        test_reclaim_with_broken_rule6(s);
+        test_commit_without_touch(s);
+    }
+    /* The seeds must reach what the tests are for. */
+    CHECK(hostile_multi > 100 && hostile_rule6_runs > 20);
+    CHECK(hostile_victims > 500 && hostile_stranded > 20 && hostile_head_victims > 20);
+}
+
 int main(int argc, char **argv) {
     uint64_t seed = 0;
-    bool one_seed = false;
+    bool one_seed = false, hostile_only = false;
     long iters = 5000;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
             seed = strtoull(argv[++i], NULL, 0);
             one_seed = true;
+        } else if (strcmp(argv[i], "--hostile-only") == 0) {
+            hostile_only = true;                 /* tests 8b to 8d alone */
         } else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
             iters = strtol(argv[++i], NULL, 0);
         } else {
-            fprintf(stderr, "usage: %s [--seed N] [--iters N]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--seed N] [--iters N] [--hostile-only]\n", argv[0]);
             return 2;
         }
     }
@@ -2225,6 +2861,12 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    if (hostile_only) {                         /* tests 8b to 8d alone */
+        run_hostile();
+        if (failures) return 1;
+        printf("test_kvchunk_core: hostile ok\n");
+        return 0;
+    }
     test_add_and_get();
     test_add_rejects();
     test_heads();
@@ -2241,6 +2883,7 @@ int main(int argc, char **argv) {
     test_status_names();
     test_token_hash();
     test_token_changes();
+    run_hostile();
 
     wcount total;
     memset(&total, 0, sizeof(total));
