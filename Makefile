@@ -337,6 +337,7 @@ test-rocm:
 		tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args tests/test_prompt_prefix \
 		tests/test_qwen_state_split \
 		tests/test_kvchunk_core \
+		tests/test_kvchunk_store \
 		ds4 ds4-server ds4-bench ds4-agent \
 		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o $(ROCM_MMQ_OBJS) $(ROCM_HALO_OBJS)" \
 		CFLAGS="$(CFLAGS) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD" \
@@ -352,6 +353,7 @@ test-rocm:
 	./tests/test_gpu_args_cli.sh
 	./tests/test_prompt_prefix
 	./tests/test_kvchunk_core
+	./tests/test_kvchunk_store
 
 ds4: ds4_cli.o ds4_help.o ds4_prompt_prefix.o linenoise.o ds4_gpu_args.o $(CORE_OBJS)
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
@@ -1424,6 +1426,21 @@ tests/test_kvchunk_core: tests/test_kvchunk_core.o ds4_kvchunk.o
 test-kvchunk-core: tests/test_kvchunk_core
 	./tests/test_kvchunk_core
 
+# The file layer of the disk KV chunk store: plain C, a fake engine, a
+# mkdtemp directory.
+ds4_kvchunk_store.o: ds4_kvchunk_store.c ds4_kvchunk_store.h ds4_kvchunk.h ds4_sha256.h
+	$(CC) $(CFLAGS) -c -o $@ ds4_kvchunk_store.c
+
+tests/test_kvchunk_store.o: tests/test_kvchunk_store.c ds4_kvchunk_store.h ds4_kvchunk.h ds4_sha256.h
+	$(CC) $(CFLAGS) -I. -c -o $@ $<
+
+tests/test_kvchunk_store: tests/test_kvchunk_store.o ds4_kvchunk_store.o ds4_kvchunk.o
+	$(CC) $(CFLAGS) -o $@ $^
+
+.PHONY: test-kvchunk-store
+test-kvchunk-store: tests/test_kvchunk_store
+	./tests/test_kvchunk_store
+
 .PHONY: test-frontends
 test-frontends: ds4_test ds4_agent_test test-web-recovery
 	./ds4_test --server
@@ -1515,6 +1532,7 @@ clean:
 	rm -f tests/test_qwen4_ngram_state
 	rm -f tests/test_qwen_state_split
 	rm -f tests/test_kvchunk_core
+	rm -f tests/test_kvchunk_store
 	rm -f tests/test_web_recovery
 	rm -f $(ROCM_HALO_OBJS) rocm/halo/output_b/code.inc tests/test_halo_shapes ds4-kernel-halo-moe tests/test_halo_moe_rocm.o
 	rm -f tests/test_metal_ssd_experts
