@@ -11357,6 +11357,25 @@ static int kv_cache_chat_anchor_pos(const kv_disk_cache *kc,
     return ds4_kvstore_chat_anchor_pos(kc, prompt, user_token_id, assistant_token_id);
 }
 
+/* The cold-checkpoint anchor of a prompt for the loaded model.  Qwen renders
+ * ChatML: a role is text after <|im_start|>, and the engine has no user or
+ * assistant token.  Find its turns by the marker sequences, tokenized as the
+ * prompt is. */
+static int kv_cache_engine_chat_anchor_pos(server *s, const ds4_tokens *prompt) {
+    if (!ds4_engine_is_qwen4(s->engine)) {
+        return kv_cache_chat_anchor_pos(&s->kv, prompt,
+                                        ds4_token_user(s->engine),
+                                        ds4_token_assistant(s->engine));
+    }
+    ds4_tokens user = {0}, assistant = {0};
+    ds4_tokenize_rendered_chat(s->engine, "<|im_start|>user", &user);
+    ds4_tokenize_rendered_chat(s->engine, "<|im_start|>assistant", &assistant);
+    const int pos = ds4_kvstore_chat_anchor_pos_seq(&s->kv, prompt, &user, &assistant);
+    ds4_tokens_free(&user);
+    ds4_tokens_free(&assistant);
+    return pos;
+}
+
 
 static int kv_cache_continued_store_target(const kv_disk_cache *kc, int live_tokens) {
     return ds4_kvstore_continued_store_target(kc, live_tokens);
@@ -14461,9 +14480,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         s->kv.opt.cold_max_tokens > 0 &&
         prompt_for_sync->len <= s->kv.opt.cold_max_tokens)
     {
-        const int anchor = kv_cache_chat_anchor_pos(&s->kv, prompt_for_sync,
-                                                    ds4_token_user(s->engine),
-                                                    ds4_token_assistant(s->engine));
+        const int anchor = kv_cache_engine_chat_anchor_pos(s, prompt_for_sync);
         cold_store_len = anchor >= s->kv.opt.min_tokens ?
                          anchor : kv_cache_store_len(&s->kv, prompt_for_sync->len);
     }
@@ -22834,6 +22851,49 @@ static void test_kv_cache_chat_anchor_ignores_multiturn_tail(void) {
     ds4_tokens_free(&prompt);
 }
 
+/* ChatML: the role is a token sequence that starts with a shared token. */
+static void test_kv_cache_chat_anchor_matches_marker_sequences(void) {
+    enum { IM_START = 9000, USER = 9001, ASSISTANT = 9002, SYSTEM = 9003 };
+    kv_disk_cache kc = {0};
+    kc.opt = kv_cache_default_options();
+    kc.opt.min_tokens = 2;
+
+    ds4_tokens user = {0}, assistant = {0}, empty = {0}, prompt = {0};
+    ds4_tokens_push(&user, IM_START);
+    ds4_tokens_push(&user, USER);
+    ds4_tokens_push(&assistant, IM_START);
+    ds4_tokens_push(&assistant, ASSISTANT);
+
+    ds4_tokens_push(&prompt, IM_START);
+    ds4_tokens_push(&prompt, SYSTEM);
+    ds4_tokens_push(&prompt, USER);      /* the word, not a turn */
+    ds4_tokens_push(&prompt, IM_START);  /* scaffolding user turn */
+    ds4_tokens_push(&prompt, USER);
+    ds4_tokens_push(&prompt, 1);
+    ds4_tokens_push(&prompt, IM_START);  /* the task starts here */
+    ds4_tokens_push(&prompt, USER);
+    ds4_tokens_push(&prompt, 2);
+    ds4_tokens_push(&prompt, IM_START);  /* stop scanning here */
+    ds4_tokens_push(&prompt, ASSISTANT);
+    ds4_tokens_push(&prompt, IM_START);  /* later turn: not a cold anchor */
+    ds4_tokens_push(&prompt, USER);
+    TEST_ASSERT(ds4_kvstore_chat_anchor_pos_seq(&kc, &prompt, &user, &assistant) == 6);
+
+    kc.opt.min_tokens = 7;
+    TEST_ASSERT(ds4_kvstore_chat_anchor_pos_seq(&kc, &prompt, &user, &assistant) == -1);
+    kc.opt.min_tokens = 2;
+    TEST_ASSERT(ds4_kvstore_chat_anchor_pos_seq(&kc, &prompt, &empty, &assistant) == -1);
+    TEST_ASSERT(ds4_kvstore_chat_anchor_pos_seq(&kc, &prompt, &user, &empty) == -1);
+
+    /* A marker cut off by the end of the prompt does not match. */
+    prompt.len = 7;
+    TEST_ASSERT(ds4_kvstore_chat_anchor_pos_seq(&kc, &prompt, &user, &assistant) == 3);
+
+    ds4_tokens_free(&user);
+    ds4_tokens_free(&assistant);
+    ds4_tokens_free(&prompt);
+}
+
 static void test_kv_cache_continued_uses_aligned_frontiers(void) {
     kv_disk_cache kc = {0};
     kc.enabled = true;
@@ -24399,6 +24459,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_store_len_uses_configured_boundary();
     test_kv_cache_chat_anchor_uses_last_user_before_assistant();
     test_kv_cache_chat_anchor_ignores_multiturn_tail();
+    test_kv_cache_chat_anchor_matches_marker_sequences();
     test_kv_cache_continued_uses_aligned_frontiers();
     test_kv_cache_cold_store_suppresses_duplicate_continued_boundary();
     test_kv_cache_file_size_must_fit_budget();
