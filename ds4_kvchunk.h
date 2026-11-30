@@ -87,9 +87,12 @@ typedef enum {
     DS4_KVCHUNK_ERR_DUPLICATE,       /* same hash, other content (I1) */
     DS4_KVCHUNK_ERR_PARENT_MISMATCH, /* start or cursor != parent end (I2) */
     DS4_KVCHUNK_ERR_SHORT_FILE,      /* file size != size its header gives */
-    DS4_KVCHUNK_ERR_RANGE,           /* end <= start, or a root link off 0 */
+    DS4_KVCHUNK_ERR_RANGE,           /* bad argument: end <= start, a parent
+                                      * link that cannot be, a missing head
+                                      * or facts, a count off the list */
     DS4_KVCHUNK_ERR_NOT_FOUND,       /* no entry with that hash */
-    DS4_KVCHUNK_ERR_POSITION,        /* save position outside (tip, tokens] */
+    DS4_KVCHUNK_ERR_POSITION,        /* save at 0, below the tip, or past
+                                      * the tokens */
     DS4_KVCHUNK_ERR_STALE_PLAN,      /* chain, tokens or index changed */
     DS4_KVCHUNK_ERR_HASH_MISMATCH,   /* loaded ids do not give the names */
     DS4_KVCHUNK_ERR_INCOMPLETE,      /* chain is broken (I3) */
