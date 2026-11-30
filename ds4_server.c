@@ -11839,6 +11839,53 @@ static size_t kvchunk_anchor_key_len(server *s, const kvchunk_text_anchor *a, in
     return key;
 }
 
+/* ChatML (Qwen) writes each role as text after <|im_start|>.  So the engine
+ * has no user or assistant token, and kv_cache_chat_anchor_pos never finds a
+ * system end in a Qwen prompt.  The chunk store serves Qwen only, so it finds
+ * turns by these markers, tokenized as the prompt is. */
+#define KVCHUNK_USER_MARKER "<|im_start|>user"
+#define KVCHUNK_ASSISTANT_MARKER "<|im_start|>assistant"
+
+static bool kvchunk_tokens_at(const ds4_tokens *t, int pos, const ds4_tokens *seq) {
+    if (seq->len <= 0 || pos + seq->len > t->len) return false;
+    return memcmp(t->v + pos, seq->v, (size_t)seq->len * sizeof(*seq->v)) == 0;
+}
+
+/* The system end of a prompt, as kv_cache_chat_anchor_pos places it: the
+ * start of the last user turn before the first assistant turn (some clients
+ * send stable user-role scaffolding first).  -1, with *why, when there is no
+ * such turn or the prefix before it is shorter than min_tokens. */
+static int kvchunk_system_end_pos(const ds4_tokens *prompt, const ds4_tokens *user,
+                                  const ds4_tokens *assistant, int min_tokens,
+                                  const char **why) {
+    int last = -1;
+    for (int i = 0; i < prompt->len; i++) {
+        if (kvchunk_tokens_at(prompt, i, assistant)) break;
+        if (kvchunk_tokens_at(prompt, i, user)) last = i;
+    }
+    *why = NULL;
+    if (last < 0) {
+        *why = "no user turn before the first assistant turn";
+        return -1;
+    }
+    if (last < min_tokens) {
+        *why = "the prefix before the user turn is shorter than --kv-cache-min-tokens";
+        return -1;
+    }
+    return last;
+}
+
+static int kvchunk_system_end(server *s, const ds4_tokens *prompt, const char **why) {
+    ds4_tokens user = {0}, assistant = {0};
+    ds4_tokenize_rendered_chat(s->engine, KVCHUNK_USER_MARKER, &user);
+    ds4_tokenize_rendered_chat(s->engine, KVCHUNK_ASSISTANT_MARKER, &assistant);
+    const int pos = kvchunk_system_end_pos(prompt, &user, &assistant,
+                                           s->kvchunk_opt.min_tokens, why);
+    ds4_tokens_free(&user);
+    ds4_tokens_free(&assistant);
+    return pos;
+}
+
 static const char *kvchunk_trigger_name(ds4_kvchunk_trigger t) {
     switch (t) {
     case DS4_KVCHUNK_TRIGGER_SYSTEM_END: return "system-end";
@@ -14404,13 +14451,14 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         ds4_tokens_free(&prefix);
     }
     if (s->kvchunk && !multimodal && j->req.kind == REQ_CHAT && cached == 0 && !kvchunk_hit) {
-        /* SYSTEM_END: prefill to the stable chat prefix the old store's cold
-         * checkpoint uses, save it, then continue to the real prompt. */
-        const kv_disk_cache anchor_opt = { .opt = s->kvchunk_opt };
-        const int anchor = kv_cache_chat_anchor_pos(&anchor_opt, prompt_for_sync,
-                                                    ds4_token_user(s->engine),
-                                                    ds4_token_assistant(s->engine));
-        if (anchor >= s->kvchunk_opt.min_tokens && anchor < prompt_for_sync->len) {
+        /* SYSTEM_END: prefill to the system end, save it, then continue to
+         * the real prompt. */
+        const char *why = NULL;
+        const int anchor = kvchunk_system_end(s, prompt_for_sync, &why);
+        if (anchor < 0) {
+            server_log(DS4_LOG_KVCACHE, "ds4-server: kv chunk system-end skipped slot=%d: %s",
+                       slot->id, why);
+        } else {
             ds4_tokens prefix = {0};
             tokens_copy_prefix(&prefix, prompt_for_sync, anchor);
             const int rc = server_session_sync(s, slot, &prefix, err, sizeof(err));
@@ -16968,6 +17016,46 @@ static void test_kvchunk_cut_key_len(void) {
     /* No request text, or a length without bytes. */
     TEST_ASSERT(kvchunk_cut_key_len(NULL, 0, 0, "", 0) == 0);
     TEST_ASSERT(kvchunk_cut_key_len(req, n, 0, NULL, 3) == 0);
+}
+
+/* The system end is the start of the last user turn before the first
+ * assistant turn, found by marker token sequences, never shorter than
+ * min_tokens.  Tokens: 1 <|im_start|>, 2 <|im_end|>, 9 system, 10 user,
+ * 11 assistant, 5 text. */
+static void test_kvchunk_system_end_pos(void) {
+    int u[] = {1, 10}, as[] = {1, 11};
+    const ds4_tokens user = {.v = u, .len = 2, .cap = 2};
+    const ds4_tokens assistant = {.v = as, .len = 2, .cap = 2};
+    const char *why = NULL;
+
+    /* system, user, generation prompt */
+    int first[] = {1, 9, 5, 5, 2, 1, 10, 5, 2, 1, 11};
+    const ds4_tokens p1 = {.v = first, .len = 11, .cap = 11};
+    TEST_ASSERT(kvchunk_system_end_pos(&p1, &user, &assistant, 1, &why) == 5);
+    TEST_ASSERT(why == NULL);
+    TEST_ASSERT(kvchunk_system_end_pos(&p1, &user, &assistant, 5, &why) == 5);
+    TEST_ASSERT(kvchunk_system_end_pos(&p1, &user, &assistant, 6, &why) == -1);
+    TEST_ASSERT(why && strstr(why, "--kv-cache-min-tokens"));
+
+    /* user scaffolding, the task's user turn, an assistant turn, then a
+     * tool-result user turn: the anchor is the task's turn */
+    int multi[] = {1, 9, 5, 2, 1, 10, 5, 2, 1, 10, 5, 2, 1, 11, 5, 2, 1, 10, 5, 2, 1, 11};
+    const ds4_tokens p2 = {.v = multi, .len = 22, .cap = 22};
+    TEST_ASSERT(kvchunk_system_end_pos(&p2, &user, &assistant, 1, &why) == 8);
+
+    /* no user turn before the first assistant turn */
+    int none[] = {1, 9, 5, 2, 1, 11, 5, 2, 1, 10, 5};
+    const ds4_tokens p3 = {.v = none, .len = 11, .cap = 11};
+    TEST_ASSERT(kvchunk_system_end_pos(&p3, &user, &assistant, 1, &why) == -1);
+    TEST_ASSERT(why && strstr(why, "no user turn"));
+
+    /* a marker cut by the prompt's end, and an empty marker, do not match;
+     * the token after the end would complete the marker */
+    int cut[] = {1, 9, 5, 2, 1, 10};
+    const ds4_tokens p4 = {.v = cut, .len = 5, .cap = 6};
+    TEST_ASSERT(kvchunk_system_end_pos(&p4, &user, &assistant, 1, &why) == -1);
+    const ds4_tokens empty = {0};
+    TEST_ASSERT(kvchunk_system_end_pos(&p1, &empty, &assistant, 1, &why) == -1);
 }
 
 /* A prefill's anchor: the request's own tokens render from 0, a live text
@@ -23904,6 +23992,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_chunk_store_option();
     test_kv_store_choose();
     test_kvchunk_cut_key_len();
+    test_kvchunk_system_end_pos();
     test_kvchunk_live_anchor();
     test_multimodal_prefill_resume_frontier();
     test_batched_live_continuation_slot_binding();
