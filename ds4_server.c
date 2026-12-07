@@ -13570,7 +13570,9 @@ static void remember_thinking_checkpoint(server *s, server_slot *slot,
 
 /* Match clients that omit reasoning, while keeping the exact sampled KV.
  * Tool decoding stops at </tool_call>, BEFORE the assistant end token. Leave
- * <|im_end|> out of the visible key so the next suffix actually evaluates it. */
+ * <|im_end|> out of the visible key so the next suffix actually evaluates it.
+ * The live session binds by this key.  A disk checkpoint must be keyed by what
+ * this client will send next: see remember_qwen_tool_turn_visible_checkpoint. */
 static char *build_qwen_tool_turn_visible_text(const request *r,
                                                const char *finish,
                                                bool inside_thinking,
@@ -13598,11 +13600,20 @@ static bool remember_qwen_tool_turn_visible_checkpoint(server *s, server_slot *s
                                                        const char *finish,
                                                        bool inside_thinking,
                                                        const char *content,
-                                                       const tool_calls *calls) {
+                                                       const tool_calls *calls,
+                                                       bool visible_continuation) {
     char *visible = build_qwen_tool_turn_visible_text(&j->req, finish,
                                                      inside_thinking, content, calls);
     if (!visible) return false;
     thinking_live_remember(s, slot, visible, &j->req);
+    /* A client that sends reasoning back never matches the visible key on
+     * disk, so key its checkpoint by the sampled tokens, as
+     * remember_thinking_checkpoint does.  A request that continued by the
+     * visible key shows a client that omits reasoning. */
+    pthread_mutex_lock(&s->tool_mu);
+    slot->thinking_live.token_text_disk_key =
+        j->req.prompt_preserves_reasoning && !visible_continuation;
+    pthread_mutex_unlock(&s->tool_mu);
     server_log(DS4_LOG_KVCACHE,
                "ds4-server: qwen tool-turn visible checkpoint remembered ctx=%s live=%d visible=%zu",
                ctx, ds4_session_pos(slot->session),
@@ -15315,7 +15326,9 @@ decode_again:
         if (!remember_qwen_tool_turn_visible_checkpoint(
                 s, slot, j, ctx_span, finish, thinking.inside,
                 parsed_content ? parsed_content : "",
-                &parsed_calls))
+                &parsed_calls,
+                thinking_live_continuation ||
+                (disk_cache_ext_flags & KV_EXT_THINKING_VISIBLE)))
         {
             thinking_live_clear(s, slot);
         }
@@ -19585,6 +19598,58 @@ static void test_qwen_tool_visible_checkpoint_boundary(void) {
             chat_msgs_free(&msgs);
         }
     }
+}
+
+/* A tool turn's disk checkpoint is keyed by what the client sends next: the
+ * sampled tokens when the client sends reasoning back, the visible transcript
+ * when the request showed that it omits reasoning.  The live key stays. */
+static void test_qwen_tool_turn_disk_key(void) {
+    server s = {0};
+    pthread_mutex_init(&s.tool_mu, NULL);
+    int tok[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    chat_msgs msgs = {0};
+    chat_msg user = {0};
+    user.role = xstrdup("user");
+    user.content = xstrdup("run it");
+    chat_msgs_push(&msgs, user);
+    tool_calls calls = {0};
+    tool_call call = {0};
+    call.name = xstrdup("bash");
+    call.arguments = xstrdup("{}");
+    tool_calls_push(&calls, call);
+    calls.raw_tool_text = xstrdup(
+        "\n\n<tool_call>\n<function=bash>\n</function>\n</tool_call>");
+    /* {prompt keeps reasoning, request continued by the visible key} */
+    const bool cases[][3] = {
+        {true, false, false},   /* reasoning comes back: token key */
+        {true, true, true},     /* client omits reasoning: visible key */
+        {false, false, true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        server_slot slot = {0};
+        slot.session = ds4_session_new_test_checkpoint(tok, 10);
+        job j = {0};
+        j.req.kind = REQ_CHAT;
+        j.req.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+        j.req.think_mode = DS4_THINK_HIGH;
+        j.req.prompt_text = render_qwen_chat_prompt_text(&msgs, NULL, NULL, j.req.think_mode);
+        j.req.prompt_preserves_reasoning = cases[i][0];
+        TEST_ASSERT(remember_qwen_tool_turn_visible_checkpoint(
+            &s, &slot, &j, "test", "tool_calls", false, "", &calls, cases[i][1]));
+        TEST_ASSERT(slot.thinking_live.valid && slot.thinking_live.live_tokens == 10 &&
+                    slot.thinking_live.visible_text != NULL);
+        uint8_t ext = 0;
+        const char *key = NULL;
+        char *text = slot_visible_text(&s, &slot, 10, &ext, &key);
+        TEST_ASSERT((text != NULL) == cases[i][2]);
+        free(text);
+        visible_live_free(&slot.thinking_live);
+        ds4_session_free_test_checkpoint(slot.session);
+        request_free(&j.req);
+    }
+    tool_calls_free(&calls);
+    chat_msgs_free(&msgs);
+    pthread_mutex_destroy(&s.tool_mu);
 }
 
 static void test_render_qwen_tool_round_trip(void) {
@@ -24174,6 +24239,7 @@ static void ds4_server_unit_tests_run(void) {
     test_render_qwen_chat_prompt_text();
     test_render_qwen_tool_round_trip();
     test_qwen_tool_visible_checkpoint_boundary();
+    test_qwen_tool_turn_disk_key();
     test_qwen_decode_tracker_markers();
     test_parse_qwen_tool_call_message();
     test_qwen_literal_tool_end_in_argument();
