@@ -593,16 +593,18 @@ static void test_round_trip(void) {
     prefill(&s, t, 20);
     CHECK(save(&f, &s, ch, 20, CUT, true, NULL, at(0), &r));
     CHECK(r.kind == NEW && r.start == 0 && r.end == 20 && r.chunk_written && !r.head_written);
-    CHECK(r.bytes_written == CHUNK20);
+    CHECK(r.chunk_bytes_written == CHUNK20 && r.head_bytes_written == 0);
     prefill(&s, t, 40);
     CHECK(save(&f, &s, ch, 40, EVICT, false, NULL, at(1), &r));
     CHECK(r.kind == NEW && r.chunk_written && r.head_written);
+    CHECK(r.chunk_bytes_written == CHUNK20 && r.head_bytes_written == 32 + HEAD);
     prefill(&s, t, 60);
     CHECK(save(&f, &s, ch, 60, CUT, true, NULL, at(2), &r));
     CHECK(r.kind == NEW && r.chunk_written && !r.head_written);
     /* At an existing checkpoint only the head is written. */
     CHECK(save(&f, &s, ch, 60, EVICT, true, NULL, at(3), &r));
     CHECK(r.kind == SAME && !r.chunk_written && r.head_written);
+    CHECK(r.chunk_bytes_written == 0 && r.head_bytes_written == 32 + HEAD);
     prefill(&s, t, 100);
     CHECK(save(&f, &s, ch, 100, SHUTDOWN, true, tool, at(4), &r));
     CHECK(r.kind == NEW && r.start == 60 && r.chunk_written && r.head_written);
@@ -2288,7 +2290,9 @@ static void op_save(world *w) {
         if (r.kind == SAME) w->cv.save_same++;
         if (r.kind == EXISTS) w->cv.save_exists++;
         V(r.chunk_written == (r.kind == NEW));
-        if (r.kind == NEW) V(r.bytes_written >= declared);
+        V((r.chunk_bytes_written > 0) == r.chunk_written);
+        if (!w->dirty && r.kind == NEW) V(r.chunk_bytes_written == declared);
+        V(r.head_bytes_written == (r.head_written ? 32 + HEAD : 0));
         if (keyed && r.kind == NEW && t.n == 0) w->cv.save_text_empty++;
         if (r.kind == NEW && tool_len) w->cv.save_tool++;
         lost l = check_reclaim(w, &d0, &d1, r.kind == NEW ? declared : 0, prot, n_prot);

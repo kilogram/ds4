@@ -773,7 +773,7 @@ static void save_head(ds4_kvchunk_store *st, const ds4_kvchunk_store_save_args *
         return;
     }
     out->head_written = true;
-    out->bytes_written += h.declared;
+    out->head_bytes_written = h.declared;
 }
 
 bool ds4_kvchunk_store_save(ds4_kvchunk_store *st,
@@ -870,7 +870,7 @@ bool ds4_kvchunk_store_save(ds4_kvchunk_store *st,
             return false;
         }
         out->chunk_written = true;
-        out->bytes_written = h.declared;
+        out->chunk_bytes_written = h.declared;
     } else if (ds4_kvchunk_commit_save(st->kc, a->chain, a->tokens, a->n_tokens, &sp, NULL,
                                        mtime, err, err_len) != DS4_KVCHUNK_OK) {
         return false;

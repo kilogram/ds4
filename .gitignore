@@ -136,3 +136,4 @@ ds4-kernel-v41-tp-gates
 /tests/test_halo_shapes
 
 /ds4-kernel-halo-moe
+tests/test_metrics

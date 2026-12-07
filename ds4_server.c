@@ -5,6 +5,7 @@
 #include "ds4_help.h"
 #include "ds4_kvstore.h"
 #include "ds4_kvchunk_store.h"
+#include "ds4_metrics.h"
 #include "ds4_tp.h"
 #include "rax.h"
 
@@ -11689,7 +11690,11 @@ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
  * Locks: inference_mu (recursive; prefill callbacks run under it), then
  * kv_mu around each store call.  The store has no lock of its own, and a
  * slot's chain changes only under kv_mu.  tool_mu is taken under
- * inference_mu only, never together with kv_mu. */
+ * inference_mu only, never together with kv_mu.  The metrics hooks take only
+ * ds4_metrics.c's own lock, which is a leaf: they may run under kv_mu.
+ *
+ * Metrics: each save or load line has a hook at its site with the same
+ * numbers, and each store call samples the index size under kv_mu. */
 
 static uint64_t kvchunk_rows_bytes(void *ss, uint32_t from, uint32_t to) {
     return ds4_session_rows_bytes(ss, (ds4_row_cursor){from}, (ds4_row_cursor){to});
@@ -11790,6 +11795,7 @@ static bool kvchunk_open(server *s, const char *dir, uint64_t budget_mb,
     }
     ds4_kvchunk_stats st;
     ds4_kvchunk_stats_get(ds4_kvchunk_store_index(s->kvchunk), &st);
+    ds4_metrics_kv_chunk_store_size(st.chunk_bytes, st.head_bytes, st.entries);
     server_log(DS4_LOG_DEFAULT,
                "ds4-server: kv chunk store dir=%s chunk_budget=%llu MiB head_budget=%llu MiB "
                "entries=%zu heads=%zu foreign=%zu cut_interval=%d",
@@ -11797,6 +11803,14 @@ static bool kvchunk_open(server *s, const char *dir, uint64_t budget_mb,
                (unsigned long long)(cfg.head_budget >> 20),
                st.entries, st.heads, st.foreign, opt.continued_interval_tokens);
     return true;
+}
+
+/* Give the metrics the index totals after a save or load.  The caller holds
+ * kv_mu, which guards the index; the scrape takes no server lock. */
+static void kvchunk_sample_size(server *s) {
+    ds4_kvchunk_stats st;
+    ds4_kvchunk_stats_get(ds4_kvchunk_store_index(s->kvchunk), &st);
+    ds4_metrics_kv_chunk_store_size(st.chunk_bytes, st.head_bytes, st.entries);
 }
 
 /* The text key of a save at tokens [0, base + n): the request's first
@@ -11985,22 +11999,28 @@ static void kvchunk_save(server *s, server_slot *slot, ds4_kvchunk_trigger trigg
     const double t0 = now_sec();
     pthread_mutex_lock(&s->kv_mu);
     const bool ok = ds4_kvchunk_store_save(s->kvchunk, &a, &r, err, sizeof(err));
+    kvchunk_sample_size(s);
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
     free(map);
+    const double secs = now_sec() - t0;
     if (!ok) {
+        ds4_metrics_kv_chunk_save_failed(r.files_deleted, secs);
         server_log(DS4_LOG_WARNING,
                    "ds4-server: kv chunk save failed slot=%d trigger=%s pos=%d: %s",
                    slot->id, kvchunk_trigger_name(trigger), pos, err);
         return;
     }
+    ds4_metrics_kv_chunk_saved(kvchunk_trigger_name(trigger), r.chunk_bytes_written,
+                               r.head_bytes_written, r.files_deleted, secs);
     server_log(DS4_LOG_KVCACHE,
                "ds4-server: kv chunk saved slot=%d trigger=%s kind=%s start=%u end=%u "
                "bytes=%llu head=%s key=%s deleted=%zu %.1f ms",
                slot->id, kvchunk_trigger_name(trigger), kvchunk_kind_name(r.kind),
-               r.start, r.end, (unsigned long long)r.bytes_written,
+               r.start, r.end,
+               (unsigned long long)(r.chunk_bytes_written + r.head_bytes_written),
                r.head_written ? "yes" : "no", text && r.chunk_written ? "yes" : "no",
-               r.files_deleted, (now_sec() - t0) * 1000.0);
+               r.files_deleted, secs * 1000.0);
 }
 
 /* Save the whole live session, keyed by the visible transcript the client
@@ -12047,6 +12067,7 @@ static bool kvchunk_try_load(server *s, server_slot *slot, const request *req,
         ds4_kvchunk_store_load(s->kvchunk, slot->session, slot->kvchunk_chain,
                                text, text_len, (uint64_t)time(NULL), &r, err, sizeof(err));
     if (st == DS4_KVCHUNK_STORE_FAILED) ds4_kvchunk_chain_reset(slot->kvchunk_chain);
+    kvchunk_sample_size(s);
     pthread_mutex_unlock(&s->kv_mu);
     if (st == DS4_KVCHUNK_STORE_FAILED) ds4_session_invalidate(slot->session);
     if (st == DS4_KVCHUNK_STORE_HIT) {
@@ -12067,11 +12088,15 @@ static bool kvchunk_try_load(server *s, server_slot *slot, const request *req,
     pthread_mutex_unlock(&s->inference_mu);
     if (st == DS4_KVCHUNK_STORE_HIT && r.tool_map_len)
         kvchunk_restore_tool_map(s, r.tool_map, r.tool_map_len);
+    const double secs = now_sec() - t0;
+    ds4_metrics_kv_chunk_load_done(kvchunk_status_name(st),
+                                   st == DS4_KVCHUNK_STORE_HIT ? r.n_tokens - r.head_end : 0,
+                                   secs);
     server_log(st == DS4_KVCHUNK_STORE_FAILED ? DS4_LOG_WARNING : DS4_LOG_KVCACHE,
                "ds4-server: kv chunk load slot=%d status=%s n_tokens=%u head_end=%u "
                "text_len=%llu dropped=%zu %.1f ms%s%s",
                slot->id, kvchunk_status_name(st), r.n_tokens, r.head_end,
-               (unsigned long long)r.text_len, r.files_dropped, (now_sec() - t0) * 1000.0,
+               (unsigned long long)r.text_len, r.files_dropped, secs * 1000.0,
                st == DS4_KVCHUNK_STORE_FAILED ? ": " : "",
                st == DS4_KVCHUNK_STORE_FAILED ? err : "");
     ds4_kvchunk_store_load_result_free(&r);
@@ -12749,6 +12774,8 @@ typedef struct {
     int kvchunk_step;
     int kvchunk_last_cut;
     kvchunk_text_anchor kvchunk_anchor;
+    int metrics_counted; /* evaluated tokens already added to the metrics counter */
+    int counted_pos;     /* absolute prefill position already accounted in the counter */
 } server_prefill_progress;
 
 static void request_ctx_span(char *buf, size_t len, int cached, int prompt) {
@@ -12803,6 +12830,7 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
                chunk_tps,
                avg_tps,
                elapsed);
+    ds4_metrics_decode_progress(interval_tokens, thinking, chunk_tps, avg_tps);
     *last_t = now;
     *last_completion = completion;
 }
@@ -13340,7 +13368,27 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
             }
         }
     }
-    if (is_display) return;
+    if (is_display) {
+        /* The chunk callback only fires at session sync checkpoints, which can
+         * cover thousands of tokens at once; rate() over the token counter then
+         * overshoots (a single 20k step reads as ~370 t/s on a 1m window).
+         * The display callback fires per inner prefill chunk, so account the
+         * counter here too.  Both callbacks report absolute positions on the
+         * same grid, so the chunk path below adds only what this has not. */
+        if (current > p->counted_pos) {
+            int add = current - p->counted_pos;
+            const int evaluated_total = p->prompt_tokens - p->cached_tokens;
+            if (add > evaluated_total - p->metrics_counted)
+                add = evaluated_total - p->metrics_counted;
+            if (add < 0) add = 0;
+            if (add > 0) {
+                p->metrics_counted += add;
+                p->counted_pos = current;
+                ds4_metrics_prefill_tokens(add);
+            }
+        }
+        return;
+    }
     if (p->kvchunk_step > 0 && p->srv && p->slot &&
         current - p->kvchunk_last_cut >= p->kvchunk_step) {
         size_t key = kvchunk_anchor_key_len(p->srv, &p->kvchunk_anchor, current);
@@ -13374,6 +13422,21 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
     p->last_current = current;
     p->last_t = now;
     p->seen = true;
+    /* Both callbacks report absolute positions: add only tokens the display
+     * path has not counted yet so nothing is double counted. */
+    int metrics_add = current > p->counted_pos ? current - p->counted_pos : 0;
+    {
+        /* Never let display-window resets count cached tokens as evaluated:
+         * cap the per-request total at prompt_tokens - cached_tokens. */
+        const int evaluated_total = p->prompt_tokens - p->cached_tokens;
+        if (evaluated_total <= 0) metrics_add = 0;
+        else if (p->metrics_counted + metrics_add > evaluated_total)
+            metrics_add = evaluated_total - p->metrics_counted;
+        if (metrics_add < 0) metrics_add = 0;
+    }
+    p->metrics_counted += metrics_add;
+    if (current > p->counted_pos) p->counted_pos = current;
+    ds4_metrics_prefill_progress(metrics_add, chunk_tps, avg_tps);
     char flags[64];
     log_flags(flags, sizeof(flags), p->responses_protocol,
               p->has_tools, false, false, false);
@@ -14271,6 +14334,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                    old_pos, j->req.prompt.len, common,
                    live_vision_match ? "match" : "mismatch",
                    trace_cache_miss_reason(&cache_diag));
+        ds4_metrics_kv_miss(trace_cache_miss_reason(&cache_diag));
     }
     if (multimodal && cached > 0) {
         server_log(DS4_LOG_KVCACHE,
@@ -14534,6 +14598,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     ds4_session_set_progress(slot->session, NULL, NULL);
     ds4_session_set_display_progress(slot->session, NULL, NULL);
     if (!multimodal) kv_cache_maybe_store_continued(s, slot);
+    /* Chunk callbacks already accumulated progress.metrics_counted evaluated
+     * tokens; add only what they have not seen (small prompts may produce no
+     * chunk callbacks at all). */
+    ds4_metrics_prompt_done((prompt_tokens - cached) - progress.metrics_counted,
+                            cached, cache_source, now_sec() - t0);
     server_log(DS4_LOG_PREFILL,
                "ds4-server: %s ctx=%s%s%s prompt done %.3fs",
                j->req.kind == REQ_CHAT ? "chat" : "completion",
@@ -15275,6 +15344,7 @@ decode_again:
                  saw_tool_start, saw_tool_end,
                  parsed_content ? parsed_content : (text.ptr ? text.ptr : ""),
                  parsed_reasoning, &parsed_calls, now_sec() - t0);
+    ds4_metrics_request_finish(final_finish, now_sec() - t0);
 
     if (j->req.api == API_RESPONSES) {
         if (strcmp(final_finish, "error") && strcmp(final_finish, "length")) {
@@ -15893,6 +15963,28 @@ static bool send_model(server *s, int fd, const char *id) {
     return ok;
 }
 
+static bool send_metrics(server *s, int fd) {
+    /* Per-slot context reads are done without the inference lock: a torn
+     * read costs at most one stale gauge sample. */
+    int *slot_ctx = NULL;
+    if (s->slot_count > 0) {
+        slot_ctx = malloc((size_t)s->slot_count * sizeof(int));
+        if (slot_ctx) {
+            for (int i = 0; i < s->slot_count; i++) {
+                server_slot *slot = &s->slots[i];
+                slot_ctx[i] = slot->session ? ds4_session_pos(slot->session) : 0;
+            }
+        }
+    }
+    char *text = ds4_metrics_render(s->ctx_size, s->slot_count, slot_ctx);
+    free(slot_ctx);
+    if (!text) return http_error(fd, s->enable_cors, 500, "out of memory");
+    bool ok = http_response(fd, s->enable_cors, 200,
+                            "text/plain; version=0.0.4", text);
+    free(text);
+    return ok;
+}
+
 static bool send_models(server *s, int fd) {
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
@@ -16046,6 +16138,11 @@ static void *client_main(void *arg) {
         goto done;
     }
 
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/metrics")) {
+        send_metrics(s, fd);
+        http_request_free(&hr);
+        goto done;
+    }
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models")) {
         send_models(s, fd);
         http_request_free(&hr);
@@ -16107,7 +16204,9 @@ static void *client_main(void *arg) {
     pthread_mutex_init(&j.mu, NULL);
     pthread_cond_init(&j.cv, NULL);
 
+    ds4_metrics_job_begin();
     if (!enqueue(s, &j)) {
+        ds4_metrics_job_end();
         http_error(fd, s->enable_cors, 503, "server shutting down");
         pthread_cond_destroy(&j.cv);
         pthread_mutex_destroy(&j.mu);
@@ -16115,6 +16214,7 @@ static void *client_main(void *arg) {
         goto done;
     }
     wait_for_job_or_disconnect(s, &j);
+    ds4_metrics_job_end();
 
     pthread_cond_destroy(&j.cv);
     pthread_mutex_destroy(&j.mu);
@@ -16770,6 +16870,7 @@ int main(int argc, char **argv) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
     }
+    ds4_kvstore_set_metrics_fn(ds4_metrics_kv_stored);
     if (s.disable_exact_dsml_tool_replay) {
         server_log(DS4_LOG_DEFAULT,
                    "ds4-server: exact DSML tool replay disabled; tool history uses canonical JSON rendering");
