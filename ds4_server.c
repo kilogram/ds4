@@ -4,6 +4,7 @@
 #include "ds4_gpu_args.h"
 #include "ds4_help.h"
 #include "ds4_kvstore.h"
+#include "ds4_kvchunk_store.h"
 #include "ds4_tp.h"
 #include "rax.h"
 
@@ -1185,7 +1186,21 @@ static bool parse_output_config_effort(const char **p, ds4_think_mode *effort) {
     return true;
 }
 
+/* --model-id: an operator-chosen id that replaces the engine's default id in
+ * /v1/models and in responses. The <id>-chat and <id>-reasoner variants keep
+ * the built-in thinking semantics. NULL keeps the built-in ids. */
+static const char *server_model_id_override;
+
+static bool model_is_override_variant(const char *model, const char *suffix) {
+    if (!model || !server_model_id_override) return false;
+    size_t n = strlen(server_model_id_override);
+    return !strncmp(model, server_model_id_override, n) && !strcmp(model + n, suffix);
+}
+
 static bool model_alias_disables_thinking(const char *model) {
+    if (model_is_override_variant(model, "-chat") ||
+        model_is_override_variant(model, "-no-think") ||
+        model_is_override_variant(model, "-nothink")) return true;
     return model &&
            (!strcmp(model, "deepseek-chat") ||
             !strcmp(model, "qwen3.8-flash-next-chat") ||
@@ -1203,6 +1218,7 @@ static bool model_alias_disables_thinking(const char *model) {
 }
 
 static bool model_alias_enables_thinking(const char *model) {
+    if (model_is_override_variant(model, "-reasoner")) return true;
     return model &&
            (!strcmp(model, "deepseek-reasoner") ||
             !strcmp(model, "qwen3.8-flash-next-reasoner") ||
@@ -1221,6 +1237,7 @@ static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
 }
 
 static const char *server_model_id_from_engine(ds4_engine *engine) {
+    if (server_model_id_override) return server_model_id_override;
     if (ds4_engine_is_deepseek41(engine)) return "deepseek-v4.1-flash";
     if (ds4_engine_is_qwen4(engine)) return "qwen3.8-flash-next";
     if (ds4_engine_is_glm53(engine)) return "glm-5.3-flash";
@@ -1230,6 +1247,8 @@ static const char *server_model_id_from_engine(ds4_engine *engine) {
 }
 
 static bool server_model_alias_known(const char *id) {
+    if (model_is_override_variant(id, "") || model_is_override_variant(id, "-chat") ||
+        model_is_override_variant(id, "-reasoner")) return true;
     return id &&
            (!strcmp(id, "deepseek-v4-flash") ||
             !strcmp(id, "deepseek-v4.1-flash") ||
@@ -10150,6 +10169,9 @@ struct server_slot {
     int live_text_pos;              /* checkpoint.len at render time; 0 = stale */
     size_t live_text_start;         /* rendered model start for raw completions */
     bool live_completion_start;     /* checkpoint begins with that token sequence */
+    /* The chunk-store checkpoints of this session; under kv_mu.  NULL when
+     * the chunk store is off. */
+    ds4_kvchunk_chain *kvchunk_chain;
 
     job *assigned;
     job *running;
@@ -10276,6 +10298,11 @@ struct server {
     pthread_t decode_thread;
     int default_tokens;
     kv_disk_cache kv;
+    /* The disk KV chunk store (--kv-chunk-store); NULL when it is off.  When
+     * it is on, kv stays closed.  Every call and every chain is under kv_mu. */
+    ds4_kvchunk_store *kvchunk;
+    kv_cache_options kvchunk_opt;
+    const ds4_kvchunk_chain **kvchunk_live; /* each slot's chain, for reclaim */
     tool_memory tool_mem;
     server_image_cache image_cache; /* Protected by inference_mu. */
     bool disable_exact_dsml_tool_replay;
@@ -11421,35 +11448,45 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
                                            NULL, 0, NULL);
 }
 
+/* The visible transcript the client will replay for a live frontier of
+ * live_tokens, when one is remembered: a copy, or NULL.  Both disk stores key
+ * a checkpoint of hidden reasoning by it. */
+static char *slot_visible_text(server *s, server_slot *slot, int live_tokens,
+                               uint8_t *ext_out, const char **key_out) {
+    char *visible_text = NULL;
+    pthread_mutex_lock(&s->tool_mu);
+    if (slot->responses_live.valid &&
+        slot->responses_live.live_tokens == live_tokens &&
+        slot->responses_live.visible_text &&
+        slot->responses_live.visible_text[0])
+    {
+        visible_text = xstrdup(slot->responses_live.visible_text);
+        *ext_out = KV_EXT_RESPONSES_VISIBLE;
+        *key_out = "responses-visible";
+    } else if (slot->thinking_live.valid &&
+               !slot->thinking_live.token_text_disk_key &&
+               slot->thinking_live.live_tokens == live_tokens &&
+               slot->thinking_live.visible_text &&
+               slot->thinking_live.visible_text[0])
+    {
+        visible_text = xstrdup(slot->thinking_live.visible_text);
+        *ext_out = KV_EXT_THINKING_VISIBLE;
+        *key_out = "thinking-visible";
+    }
+    pthread_mutex_unlock(&s->tool_mu);
+    return visible_text;
+}
+
 static void kv_cache_store_current(server *s, server_slot *slot,
                                    const char *reason) {
     if (!s || !slot) return;
     const ds4_tokens *tokens = ds4_session_tokens(slot->session);
     if (!tokens) return;
 
-    char *visible_text = NULL;
     uint8_t visible_ext = 0;
     const char *visible_key = NULL;
-    pthread_mutex_lock(&s->tool_mu);
-    if (slot->responses_live.valid &&
-        slot->responses_live.live_tokens == tokens->len &&
-        slot->responses_live.visible_text &&
-        slot->responses_live.visible_text[0])
-    {
-        visible_text = xstrdup(slot->responses_live.visible_text);
-        visible_ext = KV_EXT_RESPONSES_VISIBLE;
-        visible_key = "responses-visible";
-    } else if (slot->thinking_live.valid &&
-               !slot->thinking_live.token_text_disk_key &&
-               slot->thinking_live.live_tokens == tokens->len &&
-               slot->thinking_live.visible_text &&
-               slot->thinking_live.visible_text[0])
-    {
-        visible_text = xstrdup(slot->thinking_live.visible_text);
-        visible_ext = KV_EXT_THINKING_VISIBLE;
-        visible_key = "thinking-visible";
-    }
-    pthread_mutex_unlock(&s->tool_mu);
+    char *visible_text = slot_visible_text(s, slot, tokens->len,
+                                           &visible_ext, &visible_key);
 
     /* A visible live checkpoint can contain hidden reasoning that the client
      * intentionally does not replay.  For disk recovery after a session switch,
@@ -11639,6 +11676,406 @@ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
     }
     free(prompt_text);
     return loaded;
+}
+
+/* ---- disk KV chunk store (--kv-chunk-store) ----
+ *
+ * ds4_kvchunk_store.h owns every policy decision: what to write, heads,
+ * reclaim, lookup.  This block only binds its engine table to the session's
+ * row/head split, picks the text key of each save, restores the tool map of
+ * a hit, and logs one line per save or load.  It never logs prompt or reply
+ * text.  When the chunk store is on, the old store (s->kv) stays closed.
+ *
+ * Locks: inference_mu (recursive; prefill callbacks run under it), then
+ * kv_mu around each store call.  The store has no lock of its own, and a
+ * slot's chain changes only under kv_mu.  tool_mu is taken under
+ * inference_mu only, never together with kv_mu. */
+
+static uint64_t kvchunk_rows_bytes(void *ss, uint32_t from, uint32_t to) {
+    return ds4_session_rows_bytes(ss, (ds4_row_cursor){from}, (ds4_row_cursor){to});
+}
+static uint64_t kvchunk_head_bytes(void *ss) { return ds4_session_head_bytes(ss); }
+static uint64_t kvchunk_row_bytes_per_token(void *ss) {
+    return ds4_session_row_bytes_per_token(ss);
+}
+static int kvchunk_cursor(void *ss, uint32_t *pos) {
+    ds4_row_cursor c;
+    if (ds4_session_row_cursor(ss, &c) != 0) return 1;
+    *pos = c.pos;
+    return 0;
+}
+static int kvchunk_save_rows(void *ss, FILE *fp, uint32_t from, uint32_t to,
+                             char *err, size_t len) {
+    return ds4_session_save_rows(ss, fp, (ds4_row_cursor){from}, (ds4_row_cursor){to},
+                                 err, len);
+}
+static int kvchunk_save_head(void *ss, FILE *fp, char *err, size_t len) {
+    return ds4_session_save_head(ss, fp, err, len);
+}
+static int kvchunk_load_begin(void *ss, char *err, size_t len) {
+    return ds4_session_load_rows_begin(ss, err, len);
+}
+static int kvchunk_load_rows(void *ss, FILE *fp, uint32_t from, uint32_t to,
+                             uint64_t bytes, char *err, size_t len) {
+    return ds4_session_load_rows(ss, fp, (ds4_row_cursor){from}, (ds4_row_cursor){to},
+                                 bytes, err, len);
+}
+static int kvchunk_load_head(void *ss, FILE *fp, uint64_t bytes, const int *tokens,
+                             uint32_t n_tokens, char *err, size_t len) {
+    return ds4_session_load_head(ss, fp, bytes, tokens, n_tokens, err, len);
+}
+
+typedef enum { KV_STORE_NONE, KV_STORE_OLD, KV_STORE_CHUNK } kv_store_mode;
+
+#define KV_CHUNK_FALLBACK_NOTE \
+    "ds4-server: --kv-chunk-store needs a local Qwen3.8 GPU session; using the kv cache store"
+
+/* Which disk store serves.  The chunk store only when asked for and the
+ * session can split its state; *note is the line to log when it was asked
+ * for and cannot serve, else NULL. */
+static kv_store_mode kv_store_choose(bool has_dir, bool chunk_flag,
+                                     bool split_supported, const char **note) {
+    *note = NULL;
+    if (!has_dir) return KV_STORE_NONE;
+    if (!chunk_flag) return KV_STORE_OLD;
+    if (split_supported) return KV_STORE_CHUNK;
+    *note = KV_CHUNK_FALLBACK_NOTE;
+    return KV_STORE_OLD;
+}
+
+static void kvchunk_log_cb(void *ud, ds4_kvchunk_store_log_level level, const char *msg) {
+    (void)ud;
+    server_log(level == DS4_KVCHUNK_STORE_LOG_WARNING ? DS4_LOG_WARNING : DS4_LOG_KVCACHE,
+               "ds4-server: %s", msg);
+}
+
+/* Open the chunk store in dir with the server's state identity as root, and
+ * give each slot an empty chain.  A quarter of the budget is for heads.
+ * false, logged, when the identity or the directory fails. */
+static bool kvchunk_open(server *s, const char *dir, uint64_t budget_mb,
+                         kv_cache_options opt) {
+    ds4_kvchunk_store_config cfg = {
+        .dir = dir,
+        .engine = {
+            .rows_bytes = kvchunk_rows_bytes,
+            .head_bytes = kvchunk_head_bytes,
+            .row_bytes_per_token = kvchunk_row_bytes_per_token,
+            .cursor = kvchunk_cursor,
+            .save_rows = kvchunk_save_rows,
+            .save_head = kvchunk_save_head,
+            .load_begin = kvchunk_load_begin,
+            .load_rows = kvchunk_load_rows,
+            .load_head = kvchunk_load_head,
+        },
+        .log = kvchunk_log_cb,
+    };
+    char err[256] = "";
+    if (ds4_engine_state_identity(s->engine, cfg.root.b, err, sizeof(err)) != 0) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: kv chunk store: no state identity: %s", err);
+        return false;
+    }
+    const uint64_t bytes = (budget_mb ? budget_mb : DS4_KVSTORE_DEFAULT_MB) * 1024ull * 1024ull;
+    cfg.head_budget = bytes / 4;
+    cfg.chunk_budget = bytes - cfg.head_budget;
+    s->kvchunk = ds4_kvchunk_store_open(&cfg, err, sizeof(err));
+    if (!s->kvchunk) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: kv chunk store: %s", err);
+        return false;
+    }
+    s->kvchunk_opt = opt;
+    s->kvchunk_live = xmalloc((size_t)s->slot_count * sizeof(*s->kvchunk_live));
+    for (int i = 0; i < s->slot_count; i++) {
+        s->slots[i].kvchunk_chain = ds4_kvchunk_chain_new();
+        s->kvchunk_live[i] = s->slots[i].kvchunk_chain;
+    }
+    ds4_kvchunk_stats st;
+    ds4_kvchunk_stats_get(ds4_kvchunk_store_index(s->kvchunk), &st);
+    server_log(DS4_LOG_DEFAULT,
+               "ds4-server: kv chunk store dir=%s chunk_budget=%llu MiB head_budget=%llu MiB "
+               "entries=%zu heads=%zu foreign=%zu cut_interval=%d",
+               dir, (unsigned long long)(cfg.chunk_budget >> 20),
+               (unsigned long long)(cfg.head_budget >> 20),
+               st.entries, st.heads, st.foreign, opt.continued_interval_tokens);
+    return true;
+}
+
+/* The text key of a save at tokens [0, base + n): the request's first
+ * anchor_len bytes, which tokens [0, base) stand for, then rendered[0,
+ * rendered_len), the rendering of the n tokens after base.  A key only when
+ * the rendering is the request's next bytes; else 0, for no key. */
+static size_t kvchunk_cut_key_len(const char *req_text, size_t req_len, size_t anchor_len,
+                                  const char *rendered, size_t rendered_len) {
+    if (!req_text || anchor_len > req_len) return 0;
+    if (rendered_len > req_len - anchor_len) return 0;
+    if (rendered_len && (!rendered ||
+                         memcmp(req_text + anchor_len, rendered, rendered_len) != 0))
+        return 0;
+    return anchor_len + rendered_len;
+}
+
+/* Where a prefill save's text key comes from: the request text's first
+ * anchor_len bytes stand for prompt tokens [0, anchor_base), and the tokens
+ * after them are rendered.  text NULL: saves during this prefill get no key. */
+typedef struct {
+    const ds4_tokens *prompt;
+    int anchor_base;
+    const char *text;
+    size_t text_len;
+    size_t anchor_len;
+} kvchunk_text_anchor;
+
+static size_t kvchunk_anchor_key_len(server *s, const kvchunk_text_anchor *a, int cut) {
+    if (!a->text || !a->prompt || cut < a->anchor_base || cut > a->prompt->len) return 0;
+    ds4_tokens view = {
+        .v = a->prompt->v + a->anchor_base,
+        .len = cut - a->anchor_base,
+        .cap = cut - a->anchor_base,
+    };
+    size_t rendered_len = 0;
+    char *rendered = render_tokens_text(s->engine, &view, &rendered_len);
+    size_t key = kvchunk_cut_key_len(a->text, a->text_len, a->anchor_len,
+                                     rendered, rendered_len);
+    free(rendered);
+    return key;
+}
+
+/* ChatML (Qwen) writes each role as text after <|im_start|>.  So the engine
+ * has no user or assistant token, and kv_cache_chat_anchor_pos never finds a
+ * system end in a Qwen prompt.  The chunk store serves Qwen only, so it finds
+ * turns by these markers, tokenized as the prompt is. */
+#define KVCHUNK_USER_MARKER "<|im_start|>user"
+#define KVCHUNK_ASSISTANT_MARKER "<|im_start|>assistant"
+
+static bool kvchunk_tokens_at(const ds4_tokens *t, int pos, const ds4_tokens *seq) {
+    if (seq->len <= 0 || pos + seq->len > t->len) return false;
+    return memcmp(t->v + pos, seq->v, (size_t)seq->len * sizeof(*seq->v)) == 0;
+}
+
+/* The system end of a prompt, as kv_cache_chat_anchor_pos places it: the
+ * start of the last user turn before the first assistant turn (some clients
+ * send stable user-role scaffolding first).  -1, with *why, when there is no
+ * such turn or the prefix before it is shorter than min_tokens. */
+static int kvchunk_system_end_pos(const ds4_tokens *prompt, const ds4_tokens *user,
+                                  const ds4_tokens *assistant, int min_tokens,
+                                  const char **why) {
+    int last = -1;
+    for (int i = 0; i < prompt->len; i++) {
+        if (kvchunk_tokens_at(prompt, i, assistant)) break;
+        if (kvchunk_tokens_at(prompt, i, user)) last = i;
+    }
+    *why = NULL;
+    if (last < 0) {
+        *why = "no user turn before the first assistant turn";
+        return -1;
+    }
+    if (last < min_tokens) {
+        *why = "the prefix before the user turn is shorter than --kv-cache-min-tokens";
+        return -1;
+    }
+    return last;
+}
+
+static int kvchunk_system_end(server *s, const ds4_tokens *prompt, const char **why) {
+    ds4_tokens user = {0}, assistant = {0};
+    ds4_tokenize_rendered_chat(s->engine, KVCHUNK_USER_MARKER, &user);
+    ds4_tokenize_rendered_chat(s->engine, KVCHUNK_ASSISTANT_MARKER, &assistant);
+    const int pos = kvchunk_system_end_pos(prompt, &user, &assistant,
+                                           s->kvchunk_opt.min_tokens, why);
+    ds4_tokens_free(&user);
+    ds4_tokens_free(&assistant);
+    return pos;
+}
+
+static const char *kvchunk_trigger_name(ds4_kvchunk_trigger t) {
+    switch (t) {
+    case DS4_KVCHUNK_TRIGGER_SYSTEM_END: return "system-end";
+    case DS4_KVCHUNK_TRIGGER_PREFILL_CUT: return "prefill-cut";
+    case DS4_KVCHUNK_TRIGGER_TURN_END: return "turn-end";
+    case DS4_KVCHUNK_TRIGGER_EVICT: return "evict";
+    case DS4_KVCHUNK_TRIGGER_SHUTDOWN: return "shutdown";
+    }
+    return "unknown";
+}
+
+static const char *kvchunk_kind_name(ds4_kvchunk_save_kind k) {
+    switch (k) {
+    case DS4_KVCHUNK_SAVE_NEW: return "new";
+    case DS4_KVCHUNK_SAVE_SAME: return "same";
+    case DS4_KVCHUNK_SAVE_EXISTS: return "exists";
+    }
+    return "unknown";
+}
+
+static const char *kvchunk_status_name(ds4_kvchunk_store_load_status st) {
+    switch (st) {
+    case DS4_KVCHUNK_STORE_MISS: return "miss";
+    case DS4_KVCHUNK_STORE_HIT: return "hit";
+    case DS4_KVCHUNK_STORE_FAILED: return "failed";
+    }
+    return "unknown";
+}
+
+/* The tool-call map of text, in the old store's trailer format.  *map_out is
+ * NULL when text has none.  false when it cannot be built. */
+static bool kvchunk_tool_map(server *s, const char *text, size_t text_len,
+                             uint8_t **map_out, size_t *len_out) {
+    *map_out = NULL;
+    *len_out = 0;
+    char *z = xstrndup(text, text_len);
+    char *buf = NULL;
+    size_t len = 0;
+    FILE *fp = open_memstream(&buf, &len);
+    uint64_t written = 0;
+    bool ok = fp && kv_tool_map_write(s, fp, z, &written);
+    if (fp && fclose(fp) != 0) ok = false;
+    free(z);
+    if (ok && len) {
+        *map_out = (uint8_t *)buf;
+        *len_out = len;
+    } else {
+        free(buf);
+    }
+    return ok;
+}
+
+static void kvchunk_restore_tool_map(server *s, const uint8_t *map, size_t len) {
+    FILE *fp = fmemopen((void *)map, len, "rb");
+    if (!fp) return;
+    (void)kv_tool_map_load_from_pos(s, fp, NULL);
+    fclose(fp);
+}
+
+/* Save the slot's session tokens [0, pos), keyed by text[0, text_len) (text
+ * NULL: no key).  Skips short prefixes and sessions with vision state. */
+static void kvchunk_save(server *s, server_slot *slot, ds4_kvchunk_trigger trigger,
+                         int pos, const char *text, size_t text_len) {
+    pthread_mutex_lock(&s->inference_mu);
+    const ds4_tokens *tokens = ds4_session_tokens(slot->session);
+    if (!tokens || pos < s->kvchunk_opt.min_tokens || pos > tokens->len ||
+        ds4_session_has_vision_state(slot->session)) {
+        pthread_mutex_unlock(&s->inference_mu);
+        return;
+    }
+    uint8_t *map = NULL;
+    size_t map_len = 0;
+    if (text && !kvchunk_tool_map(s, text, text_len, &map, &map_len)) {
+        server_log(DS4_LOG_WARNING,
+                   "ds4-server: kv chunk tool map failed slot=%d; saving without a text key",
+                   slot->id);
+        text = NULL;
+        text_len = 0;
+    }
+    ds4_kvchunk_store_save_args a = {
+        .session = slot->session,
+        .chain = slot->kvchunk_chain,
+        .tokens = tokens->v,
+        .n_tokens = (uint32_t)tokens->len,
+        .pos = (uint32_t)pos,
+        .trigger = trigger,
+        .text = text,
+        .text_len = text_len,
+        .tool_map = map,
+        .tool_map_len = map_len,
+        .live = s->kvchunk_live,
+        .n_live = (size_t)s->slot_count,
+        .now = (uint64_t)time(NULL),
+    };
+    ds4_kvchunk_store_save_result r;
+    char err[256] = "";
+    const double t0 = now_sec();
+    pthread_mutex_lock(&s->kv_mu);
+    const bool ok = ds4_kvchunk_store_save(s->kvchunk, &a, &r, err, sizeof(err));
+    pthread_mutex_unlock(&s->kv_mu);
+    pthread_mutex_unlock(&s->inference_mu);
+    free(map);
+    if (!ok) {
+        server_log(DS4_LOG_WARNING,
+                   "ds4-server: kv chunk save failed slot=%d trigger=%s pos=%d: %s",
+                   slot->id, kvchunk_trigger_name(trigger), pos, err);
+        return;
+    }
+    server_log(DS4_LOG_KVCACHE,
+               "ds4-server: kv chunk saved slot=%d trigger=%s kind=%s start=%u end=%u "
+               "bytes=%llu head=%s key=%s deleted=%zu %.1f ms",
+               slot->id, kvchunk_trigger_name(trigger), kvchunk_kind_name(r.kind),
+               r.start, r.end, (unsigned long long)r.bytes_written,
+               r.head_written ? "yes" : "no", text && r.chunk_written ? "yes" : "no",
+               r.files_deleted, (now_sec() - t0) * 1000.0);
+}
+
+/* Save the whole live session, keyed by the visible transcript the client
+ * will replay when one is remembered, else by the rendering of its tokens
+ * (as kv_cache_store_current keys the old store). */
+static void kvchunk_save_current(server *s, server_slot *slot, ds4_kvchunk_trigger trigger) {
+    pthread_mutex_lock(&s->inference_mu);
+    const ds4_tokens *tokens = ds4_session_tokens(slot->session);
+    if (tokens && tokens->len >= s->kvchunk_opt.min_tokens &&
+        !ds4_session_has_vision_state(slot->session)) {
+        uint8_t ext = 0;
+        const char *key = NULL;
+        size_t len = 0;
+        char *text = slot_visible_text(s, slot, tokens->len, &ext, &key);
+        if (text) len = strlen(text);
+        else text = render_tokens_text(s->engine, tokens, &len);
+        kvchunk_save(s, slot, trigger, tokens->len, text, len);
+        free(text);
+    }
+    pthread_mutex_unlock(&s->inference_mu);
+}
+
+/* Load the best chunk-store match for a request the live session missed.
+ * On a hit, *effective is the chain's tokens plus the tokenized rest of the
+ * request text, *cached the position the session is valid at (0: sync it
+ * all), and *anchor ties the chain's end to the text bytes it covers.  A
+ * failed load leaves the session invalidated and the chain empty, and is a
+ * miss: full prefill. */
+static bool kvchunk_try_load(server *s, server_slot *slot, const request *req,
+                             ds4_tokens *effective, int *cached,
+                             kvchunk_text_anchor *anchor) {
+    /* Raw token completions have no text key. */
+    if (req->kind == REQ_COMPLETION || !req->prompt_text) return false;
+    const char *text = req->prompt_text;
+    const size_t text_len = strlen(text);
+    ds4_kvchunk_store_load_result r;
+    char err[256] = "";
+    const double t0 = now_sec();
+    pthread_mutex_lock(&s->inference_mu);
+    /* As kv_cache_try_load_text: saved state carries no image identity. */
+    if (ds4_session_has_vision_state(slot->session)) ds4_session_invalidate(slot->session);
+    pthread_mutex_lock(&s->kv_mu);
+    const ds4_kvchunk_store_load_status st =
+        ds4_kvchunk_store_load(s->kvchunk, slot->session, slot->kvchunk_chain,
+                               text, text_len, (uint64_t)time(NULL), &r, err, sizeof(err));
+    if (st == DS4_KVCHUNK_STORE_FAILED) ds4_kvchunk_chain_reset(slot->kvchunk_chain);
+    pthread_mutex_unlock(&s->kv_mu);
+    if (st == DS4_KVCHUNK_STORE_FAILED) ds4_session_invalidate(slot->session);
+    if (st == DS4_KVCHUNK_STORE_HIT) {
+        ds4_tokens ids = { .v = r.tokens, .len = (int)r.n_tokens, .cap = (int)r.n_tokens };
+        build_prompt_from_exact_prefix_and_text_suffix(s->engine, &ids, text + r.text_len,
+                                                       effective);
+        /* No head was loaded: the session's state is not defined. */
+        if (r.head_end == 0) ds4_session_invalidate(slot->session);
+        *cached = (int)r.head_end;
+        *anchor = (kvchunk_text_anchor){
+            .prompt = effective,
+            .anchor_base = (int)r.n_tokens,
+            .text = text,
+            .text_len = text_len,
+            .anchor_len = (size_t)r.text_len,
+        };
+    }
+    pthread_mutex_unlock(&s->inference_mu);
+    if (st == DS4_KVCHUNK_STORE_HIT && r.tool_map_len)
+        kvchunk_restore_tool_map(s, r.tool_map, r.tool_map_len);
+    server_log(st == DS4_KVCHUNK_STORE_FAILED ? DS4_LOG_WARNING : DS4_LOG_KVCACHE,
+               "ds4-server: kv chunk load slot=%d status=%s n_tokens=%u head_end=%u "
+               "text_len=%llu dropped=%zu %.1f ms%s%s",
+               slot->id, kvchunk_status_name(st), r.n_tokens, r.head_end,
+               (unsigned long long)r.text_len, r.files_dropped, (now_sec() - t0) * 1000.0,
+               st == DS4_KVCHUNK_STORE_FAILED ? ": " : "",
+               st == DS4_KVCHUNK_STORE_FAILED ? err : "");
+    ds4_kvchunk_store_load_result_free(&r);
+    return st == DS4_KVCHUNK_STORE_HIT;
 }
 
 /* A text-only suffix tokenizer would turn image markers into literal text.
@@ -12307,6 +12744,11 @@ typedef struct {
     bool stream_failed;
     double last_keepalive;
     job *request_job;
+    /* Chunk-store prefill cuts: one at the first chunk boundary at least
+     * kvchunk_step tokens past kvchunk_last_cut; 0 = off. */
+    int kvchunk_step;
+    int kvchunk_last_cut;
+    kvchunk_text_anchor kvchunk_anchor;
 } server_prefill_progress;
 
 static void request_ctx_span(char *buf, size_t len, int cached, int prompt) {
@@ -12899,6 +13341,13 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
         }
     }
     if (is_display) return;
+    if (p->kvchunk_step > 0 && p->srv && p->slot &&
+        current - p->kvchunk_last_cut >= p->kvchunk_step) {
+        size_t key = kvchunk_anchor_key_len(p->srv, &p->kvchunk_anchor, current);
+        kvchunk_save(p->srv, p->slot, DS4_KVCHUNK_TRIGGER_PREFILL_CUT, current,
+                     key ? p->kvchunk_anchor.text : NULL, key);
+        p->kvchunk_last_cut = current;
+    }
     double elapsed = now - p->t0;
     if (p->seen && current == p->last_current) {
         if (p->srv && p->slot && current > p->cached_tokens) {
@@ -13121,7 +13570,9 @@ static void remember_thinking_checkpoint(server *s, server_slot *slot,
 
 /* Match clients that omit reasoning, while keeping the exact sampled KV.
  * Tool decoding stops at </tool_call>, BEFORE the assistant end token. Leave
- * <|im_end|> out of the visible key so the next suffix actually evaluates it. */
+ * <|im_end|> out of the visible key so the next suffix actually evaluates it.
+ * The live session binds by this key.  A disk checkpoint must be keyed by what
+ * this client will send next: see remember_qwen_tool_turn_visible_checkpoint. */
 static char *build_qwen_tool_turn_visible_text(const request *r,
                                                const char *finish,
                                                bool inside_thinking,
@@ -13149,11 +13600,20 @@ static bool remember_qwen_tool_turn_visible_checkpoint(server *s, server_slot *s
                                                        const char *finish,
                                                        bool inside_thinking,
                                                        const char *content,
-                                                       const tool_calls *calls) {
+                                                       const tool_calls *calls,
+                                                       bool visible_continuation) {
     char *visible = build_qwen_tool_turn_visible_text(&j->req, finish,
                                                      inside_thinking, content, calls);
     if (!visible) return false;
     thinking_live_remember(s, slot, visible, &j->req);
+    /* A client that sends reasoning back never matches the visible key on
+     * disk, so key its checkpoint by the sampled tokens, as
+     * remember_thinking_checkpoint does.  A request that continued by the
+     * visible key shows a client that omits reasoning. */
+    pthread_mutex_lock(&s->tool_mu);
+    slot->thinking_live.token_text_disk_key =
+        j->req.prompt_preserves_reasoning && !visible_continuation;
+    pthread_mutex_unlock(&s->tool_mu);
     server_log(DS4_LOG_KVCACHE,
                "ds4-server: qwen tool-turn visible checkpoint remembered ctx=%s live=%d visible=%zu",
                ctx, ds4_session_pos(slot->session),
@@ -13581,6 +14041,29 @@ static void *decode_worker_main(void *arg) {
     return NULL;
 }
 
+/* The text anchor of a prefill the chunk store did not load.  The request's
+ * own tokens render from 0; a live text tier ties its reused tokens to the
+ * visible text they stand for.  Tool-output tiers and raw completions have
+ * no anchor, so their cuts get no key. */
+static kvchunk_text_anchor kvchunk_live_anchor(const request *req, const ds4_tokens *prompt,
+                                               const slot_reuse *reuse, int cached) {
+    if (req->kind == REQ_COMPLETION || !req->prompt_text) return (kvchunk_text_anchor){0};
+    kvchunk_text_anchor a = {
+        .prompt = prompt,
+        .text = req->prompt_text,
+        .text_len = strlen(req->prompt_text),
+    };
+    if (prompt == &req->prompt) return a;
+    if (cached > 0 && (reuse->kind == REUSE_RESPONSES_VISIBLE ||
+                       reuse->kind == REUSE_THINKING_VISIBLE ||
+                       reuse->kind == REUSE_MEMORY_TEXT)) {
+        a.anchor_base = reuse->reuse_tokens;
+        a.anchor_len = reuse->suffix_off;
+        return a;
+    }
+    return (kvchunk_text_anchor){0};
+}
+
 /* Execute one request on the worker-owned session.
  *
  * Clients resend full prompts as text.  The worker first tries the old exact
@@ -13802,7 +14285,20 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          * would silently discard the newer conversation state. */
         kv_cache_store_current(s, slot, "evict");
     }
-    if (!multimodal && cached == 0) {
+    bool kvchunk_hit = false;
+    kvchunk_text_anchor kvchunk_anchor = {0};
+    if (!multimodal && cached == 0 && s->kvchunk) {
+        /* The chunk store replaces the old store's evict and load. */
+        if (old_pos >= s->kvchunk_opt.min_tokens)
+            kvchunk_save_current(s, slot, DS4_KVCHUNK_TRIGGER_EVICT);
+        kvchunk_hit = kvchunk_try_load(s, slot, &j->req, &effective_prompt,
+                                       &cached, &kvchunk_anchor);
+        if (kvchunk_hit) {
+            disk_cached = cached;
+            cache_source = "disk-chunk";
+            prompt_for_sync = &effective_prompt;
+        }
+    } else if (!multimodal && cached == 0) {
         disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
                                         &disk_cache_path,
                                         &disk_cache_ext_flags);
@@ -13849,6 +14345,14 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         .request_job = j,
     };
     snprintf(progress.ctx, sizeof(progress.ctx), "%s", ctx_span);
+    if (s->kvchunk && !multimodal && j->req.kind == REQ_CHAT) {
+        if (!kvchunk_hit)
+            kvchunk_anchor = kvchunk_live_anchor(&j->req, prompt_for_sync, &reuse, cached);
+        progress.kvchunk_step = s->kvchunk_opt.continued_interval_tokens;
+        /* Cuts start past what the live session or the loaded chain holds. */
+        progress.kvchunk_last_cut = kvchunk_hit ? kvchunk_anchor.anchor_base : cached;
+        progress.kvchunk_anchor = kvchunk_anchor;
+    }
     char req_flags[64];
     log_flags(req_flags, sizeof(req_flags), responses_protocol,
               j->req.has_tools, false, false, false);
@@ -13956,6 +14460,39 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             suppressed_continued_last = -1;
         }
         ds4_tokens_free(&prefix);
+    }
+    if (s->kvchunk && !multimodal && j->req.kind == REQ_CHAT && cached == 0 && !kvchunk_hit) {
+        /* SYSTEM_END: prefill to the system end, save it, then continue to
+         * the real prompt. */
+        const char *why = NULL;
+        const int anchor = kvchunk_system_end(s, prompt_for_sync, &why);
+        if (anchor < 0) {
+            server_log(DS4_LOG_KVCACHE, "ds4-server: kv chunk system-end skipped slot=%d: %s",
+                       slot->id, why);
+        } else {
+            ds4_tokens prefix = {0};
+            tokens_copy_prefix(&prefix, prompt_for_sync, anchor);
+            const int rc = server_session_sync(s, slot, &prefix, err, sizeof(err));
+            ds4_tokens_free(&prefix);
+            if (rc != 0) {
+                ds4_tokens_free(&effective_prompt);
+                ds4_session_set_progress(slot->session, NULL, NULL);
+                ds4_session_set_display_progress(slot->session, NULL, NULL);
+                free(disk_cache_path);
+                if (job_cancelled(j)) {
+                    request_live_state_clear(s, slot);
+                    trace_event(s, trace_id, "cancelled during prefill");
+                    return;
+                }
+                trace_event(s, trace_id, "prefill failed: %s", err);
+                send_prefill_failure_response(s, j, &progress, ctx_span, req_flags, err);
+                return;
+            }
+            const size_t key = kvchunk_anchor_key_len(s, &progress.kvchunk_anchor, anchor);
+            kvchunk_save(s, slot, DS4_KVCHUNK_TRIGGER_SYSTEM_END, anchor,
+                         key ? progress.kvchunk_anchor.text : NULL, key);
+            progress.kvchunk_last_cut = anchor;
+        }
     }
 
     int prompt_sync_rc = multimodal ?
@@ -14789,7 +15326,9 @@ decode_again:
         if (!remember_qwen_tool_turn_visible_checkpoint(
                 s, slot, j, ctx_span, finish, thinking.inside,
                 parsed_content ? parsed_content : "",
-                &parsed_calls))
+                &parsed_calls,
+                thinking_live_continuation ||
+                (disk_cache_ext_flags & KV_EXT_THINKING_VISIBLE)))
         {
             thinking_live_clear(s, slot);
         }
@@ -14928,6 +15467,11 @@ decode_again:
                        now_sec() - t0);
         }
     }
+    /* TURN_END: after the reply is sent and its visible text and tool ids are
+     * remembered, so the key is what the client will send back.  Raw
+     * completions never load from the store, so they do not save here. */
+    if (s->kvchunk && !multimodal && j->req.kind == REQ_CHAT && strcmp(final_finish, "error"))
+        kvchunk_save_current(s, slot, DS4_KVCHUNK_TRIGGER_TURN_END);
     free(parsed_content);
     free(parsed_reasoning);
     tool_calls_free(&parsed_calls);
@@ -15352,15 +15896,15 @@ static bool send_model(server *s, int fd, const char *id) {
 static bool send_models(server *s, int fd) {
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
-    if (ds4_engine_is_deepseek41(s->engine)) {
+    if (ds4_engine_is_deepseek41(s->engine) && !server_model_id_override) {
         append_model_json(&b, s, server_model_id_from_engine(s->engine));
-    } else if (ds4_engine_is_qwen4(s->engine)) {
+    } else if (ds4_engine_is_qwen4(s->engine) && !server_model_id_override) {
         append_model_json(&b, s, "qwen3.8-flash-next");
         buf_putc(&b, ',');
         append_model_json(&b, s, "qwen3.8-flash-next-chat");
         buf_putc(&b, ',');
         append_model_json(&b, s, "qwen3.8-flash-next-reasoner");
-    } else if (ds4_engine_is_glm_dsa(s->engine)) {
+    } else if (ds4_engine_is_glm_dsa(s->engine) || server_model_id_override) {
         const char *base = server_model_id_from_engine(s->engine);
         char variant[64];
         append_model_json(&b, s, base);
@@ -15636,6 +16180,7 @@ typedef struct {
     const char *trace_path;
     const char *kv_disk_dir;
     uint64_t kv_disk_space_mb;
+    bool kv_chunk_store;       /* --kv-chunk-store: the chunk store in kv_disk_dir */
     kv_cache_options kv_cache;
     bool kv_cache_reject_different_quant;
     bool disable_exact_dsml_tool_replay;
@@ -15720,10 +16265,13 @@ static void server_close_resources(server *s) {
         s->trace = NULL;
     }
     kv_cache_close(&s->kv);
+    ds4_kvchunk_store_close(s->kvchunk);
+    free(s->kvchunk_live);
     tool_memory_free(&s->tool_mem);
     server_image_cache_clear(&s->image_cache);
     for (int i = 0; i < s->slot_count; i++) {
         server_slot *slot = &s->slots[i];
+        ds4_kvchunk_chain_free(slot->kvchunk_chain);
         live_tool_state_free(&slot->responses_live);
         live_tool_state_free(&slot->anthropic_live);
         visible_live_free(&slot->thinking_live);
@@ -15891,6 +16439,8 @@ static server_config parse_options(int argc, char **argv) {
             c.kv_disk_dir = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--kv-disk-space-mb")) {
             c.kv_disk_space_mb = (uint64_t)parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--kv-chunk-store")) {
+            c.kv_chunk_store = true;
         } else if (!strcmp(arg, "--kv-cache-min-tokens")) {
             c.kv_cache.min_tokens = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--kv-cache-cold-max-tokens")) {
@@ -15957,6 +16507,13 @@ static server_config parse_options(int argc, char **argv) {
                 server_log(DS4_LOG_DEFAULT, "ds4-server: --power must be between 1 and 100");
                 exit(2);
             }
+        } else if (!strcmp(arg, "--model-id")) {
+            server_model_id_override = need_arg(&i, argc, argv, arg);
+            size_t n = strlen(server_model_id_override);
+            if (n == 0 || n > 48) {
+                server_log(DS4_LOG_DEFAULT, "ds4-server: --model-id must be 1 to 48 characters");
+                exit(2);
+            }
         } else if (!strcmp(arg, "--dir-steering-file")) {
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dir-steering-ffn")) {
@@ -15997,6 +16554,10 @@ static server_config parse_options(int argc, char **argv) {
     {
         server_log(DS4_LOG_DEFAULT,
                    "ds4-server: --kv-cache-cold-max-tokens must be 0 or >= --kv-cache-min-tokens");
+        exit(2);
+    }
+    if (c.kv_chunk_store && !c.kv_disk_dir) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: --kv-chunk-store needs --kv-disk-dir");
         exit(2);
     }
     if (c.engine.directional_steering_file && !directional_steering_scale_set) {
@@ -16193,7 +16754,19 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (cfg.kv_disk_dir) {
+    const char *kv_store_note = NULL;
+    const kv_store_mode kv_mode =
+        kv_store_choose(cfg.kv_disk_dir != NULL, cfg.kv_chunk_store,
+                        cfg.kv_chunk_store &&
+                            ds4_session_row_split_supported(s.slots[0].session),
+                        &kv_store_note);
+    if (kv_store_note) server_log(DS4_LOG_WARNING, "%s", kv_store_note);
+    if (kv_mode == KV_STORE_CHUNK &&
+        !kvchunk_open(&s, cfg.kv_disk_dir, cfg.kv_disk_space_mb, cfg.kv_cache)) {
+        server_close_resources(&s);
+        return 1;
+    }
+    if (kv_mode == KV_STORE_OLD) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
     }
@@ -16338,6 +16911,8 @@ int main(int argc, char **argv) {
                    i, tokens->len);
         kv_cache_store_current(&s, slot, "shutdown");
     }
+    for (int i = 0; s.kvchunk && i < s.slot_count; i++)
+        kvchunk_save_current(&s, &s.slots[i], DS4_KVCHUNK_TRIGGER_SHUTDOWN);
     server_close_resources(&s);
     return 0;
 }
@@ -16398,6 +16973,288 @@ static void test_mixed_prefill_quantum_option(void) {
     TEST_ASSERT(server_prefill_quantum_for(&s, true) == 2048);
     s.mixed_prefill_quantum = defaults.mixed_prefill_quantum;
     TEST_ASSERT(server_prefill_quantum_for(&s, true) == 128);
+}
+
+/* --kv-chunk-store is off by default and only sets the flag. */
+static void test_kv_chunk_store_option(void) {
+    char *default_argv[] = {"ds4-server", "--kv-disk-dir", "/nonexistent/kv"};
+    server_config defaults = parse_options(3, default_argv);
+    TEST_ASSERT(!defaults.kv_chunk_store);
+
+    char *on_argv[] = {"ds4-server", "--kv-chunk-store", "--kv-disk-dir", "/nonexistent/kv"};
+    server_config on = parse_options(4, on_argv);
+    TEST_ASSERT(on.kv_chunk_store);
+    TEST_ASSERT(on.kv_disk_dir && !strcmp(on.kv_disk_dir, "/nonexistent/kv"));
+    TEST_ASSERT(on.kv_cache.continued_interval_tokens ==
+                defaults.kv_cache.continued_interval_tokens);
+}
+
+/* The chunk store serves only when asked for and the session can split its
+ * state.  Asked for and refused, the old store serves and one line says so. */
+static void test_kv_store_choose(void) {
+    const char *note = "unset";
+    TEST_ASSERT(kv_store_choose(false, false, false, &note) == KV_STORE_NONE);
+    TEST_ASSERT(note == NULL);
+    note = "unset";
+    TEST_ASSERT(kv_store_choose(false, true, true, &note) == KV_STORE_NONE);
+    TEST_ASSERT(note == NULL);
+    note = "unset";
+    TEST_ASSERT(kv_store_choose(true, false, true, &note) == KV_STORE_OLD);
+    TEST_ASSERT(note == NULL);
+    note = "unset";
+    TEST_ASSERT(kv_store_choose(true, true, true, &note) == KV_STORE_CHUNK);
+    TEST_ASSERT(note == NULL);
+    TEST_ASSERT(kv_store_choose(true, true, false, &note) == KV_STORE_OLD);
+    TEST_ASSERT(note && !strcmp(note, KV_CHUNK_FALLBACK_NOTE));
+    /* A session that is not a local Qwen GPU session has no split. */
+    TEST_ASSERT(!ds4_session_row_split_supported(NULL));
+}
+
+/* A cut's text key is the anchor bytes plus the rendering of the tokens
+ * after them, and only when that rendering is the request's next bytes. */
+static void test_kvchunk_cut_key_len(void) {
+    const char req[] = "SYSTEM user hello";
+    const size_t n = sizeof(req) - 1;
+    TEST_ASSERT(kvchunk_cut_key_len(req, n, 7, "user", 4) == 11);
+    TEST_ASSERT(kvchunk_cut_key_len(req, n, 0, req, n) == n);
+    TEST_ASSERT(kvchunk_cut_key_len(req, n, 7, "", 0) == 7);
+    TEST_ASSERT(kvchunk_cut_key_len(req, n, 7, NULL, 0) == 7);
+    /* Hidden text the client does not replay: no key. */
+    TEST_ASSERT(kvchunk_cut_key_len(req, n, 7, "<think>", 7) == 0);
+    TEST_ASSERT(kvchunk_cut_key_len(req, n, 0, "SYSTEM_", 7) == 0);
+    /* Past the end of the request. */
+    TEST_ASSERT(kvchunk_cut_key_len(req, n, 7, "user hello!", 11) == 0);
+    TEST_ASSERT(kvchunk_cut_key_len(req, 12, 7, "user hello", 10) == 0);
+    TEST_ASSERT(kvchunk_cut_key_len(req, n, n + 1, "", 0) == 0);
+    /* No request text, or a length without bytes. */
+    TEST_ASSERT(kvchunk_cut_key_len(NULL, 0, 0, "", 0) == 0);
+    TEST_ASSERT(kvchunk_cut_key_len(req, n, 0, NULL, 3) == 0);
+}
+
+/* The system end is the start of the last user turn before the first
+ * assistant turn, found by marker token sequences, never shorter than
+ * min_tokens.  Tokens: 1 <|im_start|>, 2 <|im_end|>, 9 system, 10 user,
+ * 11 assistant, 5 text. */
+static void test_kvchunk_system_end_pos(void) {
+    int u[] = {1, 10}, as[] = {1, 11};
+    const ds4_tokens user = {.v = u, .len = 2, .cap = 2};
+    const ds4_tokens assistant = {.v = as, .len = 2, .cap = 2};
+    const char *why = NULL;
+
+    /* system, user, generation prompt */
+    int first[] = {1, 9, 5, 5, 2, 1, 10, 5, 2, 1, 11};
+    const ds4_tokens p1 = {.v = first, .len = 11, .cap = 11};
+    TEST_ASSERT(kvchunk_system_end_pos(&p1, &user, &assistant, 1, &why) == 5);
+    TEST_ASSERT(why == NULL);
+    TEST_ASSERT(kvchunk_system_end_pos(&p1, &user, &assistant, 5, &why) == 5);
+    TEST_ASSERT(kvchunk_system_end_pos(&p1, &user, &assistant, 6, &why) == -1);
+    TEST_ASSERT(why && strstr(why, "--kv-cache-min-tokens"));
+
+    /* user scaffolding, the task's user turn, an assistant turn, then a
+     * tool-result user turn: the anchor is the task's turn */
+    int multi[] = {1, 9, 5, 2, 1, 10, 5, 2, 1, 10, 5, 2, 1, 11, 5, 2, 1, 10, 5, 2, 1, 11};
+    const ds4_tokens p2 = {.v = multi, .len = 22, .cap = 22};
+    TEST_ASSERT(kvchunk_system_end_pos(&p2, &user, &assistant, 1, &why) == 8);
+
+    /* no user turn before the first assistant turn */
+    int none[] = {1, 9, 5, 2, 1, 11, 5, 2, 1, 10, 5};
+    const ds4_tokens p3 = {.v = none, .len = 11, .cap = 11};
+    TEST_ASSERT(kvchunk_system_end_pos(&p3, &user, &assistant, 1, &why) == -1);
+    TEST_ASSERT(why && strstr(why, "no user turn"));
+
+    /* a marker cut by the prompt's end, and an empty marker, do not match;
+     * the token after the end would complete the marker */
+    int cut[] = {1, 9, 5, 2, 1, 10};
+    const ds4_tokens p4 = {.v = cut, .len = 5, .cap = 6};
+    TEST_ASSERT(kvchunk_system_end_pos(&p4, &user, &assistant, 1, &why) == -1);
+    const ds4_tokens empty = {0};
+    TEST_ASSERT(kvchunk_system_end_pos(&p1, &empty, &assistant, 1, &why) == -1);
+}
+
+/* A prefill's anchor: the request's own tokens render from 0, a live text
+ * tier anchors at its reused tokens, and other sources give no key. */
+static void test_kvchunk_live_anchor(void) {
+    request r = {0};
+    r.kind = REQ_CHAT;
+    r.prompt_text = "SYSTEM user hello";
+    ds4_tokens effective = {0};
+    slot_reuse none = {.kind = REUSE_NONE};
+    slot_reuse visible = {.kind = REUSE_THINKING_VISIBLE, .reuse_tokens = 40, .suffix_off = 7};
+    slot_reuse tool = {.kind = REUSE_RESPONSES_TOOL_OUTPUT, .reuse_tokens = 40};
+
+    kvchunk_text_anchor a = kvchunk_live_anchor(&r, &r.prompt, &none, 0);
+    TEST_ASSERT(a.prompt == &r.prompt && a.text == r.prompt_text);
+    TEST_ASSERT(a.text_len == strlen(r.prompt_text));
+    TEST_ASSERT(a.anchor_base == 0 && a.anchor_len == 0);
+
+    a = kvchunk_live_anchor(&r, &effective, &visible, 40);
+    TEST_ASSERT(a.prompt == &effective && a.text == r.prompt_text);
+    TEST_ASSERT(a.anchor_base == 40 && a.anchor_len == 7);
+
+    /* A text tier that failed to build its prompt does not anchor. */
+    a = kvchunk_live_anchor(&r, &effective, &visible, 0);
+    TEST_ASSERT(a.text == NULL);
+    a = kvchunk_live_anchor(&r, &effective, &tool, 40);
+    TEST_ASSERT(a.text == NULL);
+
+    r.kind = REQ_COMPLETION;
+    a = kvchunk_live_anchor(&r, &r.prompt, &none, 0);
+    TEST_ASSERT(a.text == NULL);
+}
+
+/* kvchunk_cut_key_len against a plain statement of its contract, for every
+ * request, anchor and rendering over a two-letter alphabet up to five bytes.
+ * The key is the anchor bytes and the rendering when the rendering is the
+ * request's next bytes, and 0 else.  Whatever it returns is a length of the
+ * request the client sent, so the key text is a byte prefix of it. */
+static void test_kvchunk_cut_key_len_exhaustive(void) {
+    size_t cases = 0, wrong = 0, not_prefix = 0;
+    for (size_t rl = 0; rl <= 5; rl++) {
+        for (unsigned rb = 0; rb < (1u << rl); rb++) {
+            char req[8];
+            for (size_t i = 0; i < rl; i++) req[i] = (char)('a' + ((rb >> i) & 1));
+            for (size_t anchor = 0; anchor <= rl + 1; anchor++) {
+                for (size_t sl = 0; sl <= 5; sl++) {
+                    for (unsigned sb = 0; sb < (1u << sl); sb++) {
+                        char rend[8];
+                        for (size_t i = 0; i < sl; i++) rend[i] = (char)('a' + ((sb >> i) & 1));
+                        const bool fits = anchor <= rl && sl <= rl - anchor &&
+                                          (sl == 0 || memcmp(req + anchor, rend, sl) == 0);
+                        const size_t want = fits ? anchor + sl : 0;
+                        const size_t got = kvchunk_cut_key_len(req, rl, anchor, rend, sl);
+                        cases++;
+                        wrong += got != want;
+                        not_prefix += got > rl;
+                        /* The same with the empty rendering passed as NULL. */
+                        if (sl == 0) wrong += kvchunk_cut_key_len(req, rl, anchor, NULL, 0) != want;
+                    }
+                }
+            }
+        }
+    }
+    TEST_ASSERT(cases > 20000);
+    TEST_ASSERT(wrong == 0);
+    TEST_ASSERT(not_prefix == 0);
+    /* A request with bytes that are not text: lengths, not C strings. */
+    const char bin[] = {'a', 0, (char)0xff, 'b'};
+    const char rend[] = {0, (char)0xff, 'x'};
+    TEST_ASSERT(kvchunk_cut_key_len(bin, 4, 1, rend, 2) == 3);
+    TEST_ASSERT(kvchunk_cut_key_len(bin, 4, 1, rend, 3) == 0);
+    TEST_ASSERT(kvchunk_cut_key_len(bin, 4, 4, NULL, 0) == 4);
+}
+
+/* kvchunk_system_end_pos against a brute-force reading of its contract on
+ * every token list over a small alphabet: the start of the last user marker
+ * that begins before the first assistant marker, when it is at least
+ * min_tokens, else -1 with a reason.  Markers that overlap each other and
+ * themselves are included. */
+static void test_kvchunk_system_end_pos_exhaustive(void) {
+    struct { int user[3], nu, asst[3], na, alpha[3], nalpha, max_len; } cfg[] = {
+        {{1, 10, 0}, 2, {1, 11, 0}, 2, {1, 10, 11}, 3, 8},
+        {{1, 1, 2}, 3, {1, 2, 0}, 2, {1, 2, 5}, 3, 8},
+        {{7, 0, 0}, 1, {7, 7, 0}, 2, {7, 5, 0}, 2, 9},
+    };
+    size_t cases = 0, wrong = 0, bad_reason = 0, bad_pos = 0;
+    for (size_t c = 0; c < sizeof(cfg) / sizeof(cfg[0]); c++) {
+        const ds4_tokens user = {.v = cfg[c].user, .len = cfg[c].nu, .cap = cfg[c].nu};
+        const ds4_tokens asst = {.v = cfg[c].asst, .len = cfg[c].na, .cap = cfg[c].na};
+        for (int len = 0; len <= cfg[c].max_len; len++) {
+            long total = 1;
+            for (int i = 0; i < len; i++) total *= cfg[c].nalpha;
+            for (long code = 0; code < total; code++) {
+                int p[12];
+                long x = code;
+                for (int i = 0; i < len; i++) {
+                    p[i] = cfg[c].alpha[x % cfg[c].nalpha];
+                    x /= cfg[c].nalpha;
+                }
+                const ds4_tokens prompt = {.v = p, .len = len, .cap = len};
+                /* Reading of the contract: where each marker starts. */
+                int first_asst = -1, last_user = -1;
+                for (int i = 0; i + cfg[c].na <= len && first_asst < 0; i++) {
+                    if (!memcmp(p + i, cfg[c].asst, (size_t)cfg[c].na * sizeof(int))) first_asst = i;
+                }
+                const int limit = first_asst < 0 ? len : first_asst;
+                for (int i = 0; i + cfg[c].nu <= len && i < limit; i++) {
+                    if (!memcmp(p + i, cfg[c].user, (size_t)cfg[c].nu * sizeof(int))) last_user = i;
+                }
+                for (int min = 0; min <= 3; min += 3) {
+                    const char *why = "unset";
+                    const int want = last_user >= min ? last_user : -1;
+                    const int got = kvchunk_system_end_pos(&prompt, &user, &asst, min, &why);
+                    cases++;
+                    wrong += got != want;
+                    if (got >= 0) {
+                        bad_reason += why != NULL;
+                        bad_pos += got < min ||
+                                   memcmp(p + got, cfg[c].user, (size_t)cfg[c].nu * sizeof(int)) != 0 ||
+                                   (first_asst >= 0 && got >= first_asst);
+                    } else {
+                        bad_reason += why == NULL;
+                    }
+                }
+            }
+        }
+    }
+    TEST_ASSERT(cases > 40000);   /* the enumeration ran, not an empty loop */
+    TEST_ASSERT(wrong == 0);
+    TEST_ASSERT(bad_reason == 0);
+    TEST_ASSERT(bad_pos == 0);
+}
+
+/* The text anchor for every kind of live reuse: only the request's own
+ * tokens, and a live text tier with reused tokens, tie a text to the cut.
+ * Tool-output tiers, token and rewind tiers and raw completions give none,
+ * so their cuts get no key.  A cut outside the prompt gets no key either. */
+static void test_kvchunk_live_anchor_every_reuse_kind(void) {
+    static char text[] = "0123456789";
+    const slot_reuse_kind kinds[] = {
+        REUSE_NONE, REUSE_RESPONSES_VISIBLE, REUSE_RESPONSES_TOOL_OUTPUT,
+        REUSE_ANTHROPIC_TOOL_OUTPUT, REUSE_MEMORY_REWIND, REUSE_MEMORY_TOKEN,
+        REUSE_THINKING_VISIBLE, REUSE_MEMORY_TEXT,
+    };
+    for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+        for (int cached = 0; cached <= 7; cached += 7) {
+            for (int own = 0; own <= 1; own++) {
+                for (int req_kind = 0; req_kind < 3; req_kind++) {
+                    request r = {0};
+                    r.kind = req_kind == 1 ? REQ_COMPLETION : REQ_CHAT;
+                    r.prompt_text = req_kind == 2 ? NULL : text;
+                    ds4_tokens effective = {0};
+                    slot_reuse ru = {.kind = kinds[k], .reuse_tokens = cached ? 7 : 0,
+                                     .suffix_off = 4};
+                    const ds4_tokens *prompt = own ? &r.prompt : &effective;
+                    kvchunk_text_anchor a = kvchunk_live_anchor(&r, prompt, &ru, cached);
+                    const bool text_tier = kinds[k] == REUSE_RESPONSES_VISIBLE ||
+                                           kinds[k] == REUSE_THINKING_VISIBLE ||
+                                           kinds[k] == REUSE_MEMORY_TEXT;
+                    const bool want = req_kind == 0 && (own || (cached > 0 && text_tier));
+                    TEST_ASSERT((a.text != NULL) == want);
+                    if (!want) {
+                        TEST_ASSERT(a.prompt == NULL && a.text_len == 0 && a.anchor_len == 0 &&
+                                    a.anchor_base == 0);
+                        continue;
+                    }
+                    TEST_ASSERT(a.prompt == prompt && a.text == text && a.text_len == 10);
+                    TEST_ASSERT(own ? (a.anchor_base == 0 && a.anchor_len == 0)
+                                    : (a.anchor_base == 7 && a.anchor_len == 4));
+                }
+            }
+        }
+    }
+    /* A cut outside the prompt, or an anchor without text, is no key.  These
+     * return before any rendering, so no engine is needed. */
+    int toks[] = {1, 2, 3, 4, 5, 6};
+    const ds4_tokens prompt = {.v = toks, .len = 6, .cap = 6};
+    kvchunk_text_anchor a = {.prompt = &prompt, .anchor_base = 2, .text = text, .text_len = 10};
+    TEST_ASSERT(kvchunk_anchor_key_len(NULL, &a, 1) == 0);    /* below the anchor */
+    TEST_ASSERT(kvchunk_anchor_key_len(NULL, &a, 7) == 0);    /* past the prompt */
+    TEST_ASSERT(kvchunk_anchor_key_len(NULL, &a, -1) == 0);
+    a.text = NULL;
+    TEST_ASSERT(kvchunk_anchor_key_len(NULL, &a, 4) == 0);
+    a.text = text;
+    a.prompt = NULL;
+    TEST_ASSERT(kvchunk_anchor_key_len(NULL, &a, 4) == 0);
 }
 
 /* Reuse-aware slot routing: the probe must recognize every way a request
@@ -18429,6 +19286,15 @@ static void test_model_alias_thinking_controls(void) {
     TEST_ASSERT(model_alias_disables_thinking("glm-5.3-flash-chat"));
     TEST_ASSERT(model_alias_disables_thinking("zai/glm-5.3-flash-chat"));
     TEST_ASSERT(model_alias_enables_thinking("glm-5.3-flash-reasoner"));
+    server_model_id_override = "qwen3.8-flash-next-ab";
+    TEST_ASSERT(server_model_alias_known("qwen3.8-flash-next-ab"));
+    TEST_ASSERT(server_model_alias_known("qwen3.8-flash-next-ab-reasoner"));
+    TEST_ASSERT(!server_model_alias_known("qwen3.8-flash-next-abx"));
+    TEST_ASSERT(model_alias_disables_thinking("qwen3.8-flash-next-ab-chat"));
+    TEST_ASSERT(model_alias_enables_thinking("qwen3.8-flash-next-ab-reasoner"));
+    TEST_ASSERT(!model_alias_disables_thinking("qwen3.8-flash-next-ab"));
+    TEST_ASSERT(!strcmp(server_model_id_from_engine(NULL), "qwen3.8-flash-next-ab"));
+    server_model_id_override = NULL;
     TEST_ASSERT(model_alias_enables_thinking("zai/glm-5.3-flash-reasoner"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash-chat"));
@@ -18732,6 +19598,58 @@ static void test_qwen_tool_visible_checkpoint_boundary(void) {
             chat_msgs_free(&msgs);
         }
     }
+}
+
+/* A tool turn's disk checkpoint is keyed by what the client sends next: the
+ * sampled tokens when the client sends reasoning back, the visible transcript
+ * when the request showed that it omits reasoning.  The live key stays. */
+static void test_qwen_tool_turn_disk_key(void) {
+    server s = {0};
+    pthread_mutex_init(&s.tool_mu, NULL);
+    int tok[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    chat_msgs msgs = {0};
+    chat_msg user = {0};
+    user.role = xstrdup("user");
+    user.content = xstrdup("run it");
+    chat_msgs_push(&msgs, user);
+    tool_calls calls = {0};
+    tool_call call = {0};
+    call.name = xstrdup("bash");
+    call.arguments = xstrdup("{}");
+    tool_calls_push(&calls, call);
+    calls.raw_tool_text = xstrdup(
+        "\n\n<tool_call>\n<function=bash>\n</function>\n</tool_call>");
+    /* {prompt keeps reasoning, request continued by the visible key} */
+    const bool cases[][3] = {
+        {true, false, false},   /* reasoning comes back: token key */
+        {true, true, true},     /* client omits reasoning: visible key */
+        {false, false, true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        server_slot slot = {0};
+        slot.session = ds4_session_new_test_checkpoint(tok, 10);
+        job j = {0};
+        j.req.kind = REQ_CHAT;
+        j.req.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+        j.req.think_mode = DS4_THINK_HIGH;
+        j.req.prompt_text = render_qwen_chat_prompt_text(&msgs, NULL, NULL, j.req.think_mode);
+        j.req.prompt_preserves_reasoning = cases[i][0];
+        TEST_ASSERT(remember_qwen_tool_turn_visible_checkpoint(
+            &s, &slot, &j, "test", "tool_calls", false, "", &calls, cases[i][1]));
+        TEST_ASSERT(slot.thinking_live.valid && slot.thinking_live.live_tokens == 10 &&
+                    slot.thinking_live.visible_text != NULL);
+        uint8_t ext = 0;
+        const char *key = NULL;
+        char *text = slot_visible_text(&s, &slot, 10, &ext, &key);
+        TEST_ASSERT((text != NULL) == cases[i][2]);
+        free(text);
+        visible_live_free(&slot.thinking_live);
+        ds4_session_free_test_checkpoint(slot.session);
+        request_free(&j.req);
+    }
+    tool_calls_free(&calls);
+    chat_msgs_free(&msgs);
+    pthread_mutex_destroy(&s.tool_mu);
 }
 
 static void test_render_qwen_tool_round_trip(void) {
@@ -23291,6 +24209,14 @@ static void ds4_server_unit_tests_run(void) {
     test_server_image_embedding_cache();
     test_batched_prefill_round_robin();
     test_mixed_prefill_quantum_option();
+    test_kv_chunk_store_option();
+    test_kv_store_choose();
+    test_kvchunk_cut_key_len();
+    test_kvchunk_system_end_pos();
+    test_kvchunk_live_anchor();
+    test_kvchunk_cut_key_len_exhaustive();
+    test_kvchunk_system_end_pos_exhaustive();
+    test_kvchunk_live_anchor_every_reuse_kind();
     test_multimodal_prefill_resume_frontier();
     test_batched_live_continuation_slot_binding();
     test_live_continuation_contract();
@@ -23313,6 +24239,7 @@ static void ds4_server_unit_tests_run(void) {
     test_render_qwen_chat_prompt_text();
     test_render_qwen_tool_round_trip();
     test_qwen_tool_visible_checkpoint_boundary();
+    test_qwen_tool_turn_disk_key();
     test_qwen_decode_tracker_markers();
     test_parse_qwen_tool_call_message();
     test_qwen_literal_tool_end_in_argument();

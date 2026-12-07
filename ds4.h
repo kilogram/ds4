@@ -673,4 +673,54 @@ int ds4_session_load_layer_payload(ds4_session *s, FILE *fp,
                                    uint32_t layer_start, uint32_t layer_end,
                                    char *err, size_t errlen);
 
+/* Row/head split of a session's state, Qwen3.8 on a local GPU session only.
+ * Rows are the append-only per-token state of [from, to); they never change
+ * once written, so rows saved at any later position are the same bytes.  The
+ * head is the fixed-size state at one position.  The MTP predictor rows are
+ * not saved: a split load zeroes them, so drafts start cold.
+ *
+ * Save: rows [from, to) for any from <= to <= the cursor; the head at the
+ * cursor only.  Each blob is exactly ds4_session_rows_bytes or
+ * ds4_session_head_bytes long; there is no staging.
+ * Load: ds4_session_load_rows_begin, then rows ascending and contiguous from
+ * 0, then the head with the n_tokens token ids of the rows.  Only then is the
+ * session valid, as after ds4_session_load_payload.  Any failure leaves the
+ * session invalidated.  The head does not hash its tokens: the caller binds
+ * a head to the tokens it was saved with.
+ *
+ * Unsupported sessions (other families, CPU builds, distributed or network
+ * tensor-parallel sessions): the size calls return 0, the others return 1
+ * with an error, and the session does not change.  Vision state and a
+ * rewound session are refused, as by the full save. */
+typedef struct {
+    uint32_t pos;   /* token count; rows [0, pos) */
+} ds4_row_cursor;
+
+bool ds4_session_row_split_supported(ds4_session *s);
+/* 0 and *out = the position when a split save is possible now. */
+int ds4_session_row_cursor(ds4_session *s, ds4_row_cursor *out);
+/* Pure arithmetic on the model shape; 0 when from > to. */
+uint64_t ds4_session_rows_bytes(ds4_session *s, ds4_row_cursor from, ds4_row_cursor to);
+uint64_t ds4_session_head_bytes(ds4_session *s);
+/* Average rows bytes per token: a block key is counted as a quarter per row.
+ * For budgets only; ds4_session_rows_bytes is exact. */
+uint64_t ds4_session_row_bytes_per_token(ds4_session *s);
+int ds4_session_save_rows(ds4_session *s, FILE *fp, ds4_row_cursor from, ds4_row_cursor to,
+                          char *err, size_t errlen);
+int ds4_session_save_head(ds4_session *s, FILE *fp, char *err, size_t errlen);
+int ds4_session_load_rows_begin(ds4_session *s, char *err, size_t errlen);
+int ds4_session_load_rows(ds4_session *s, FILE *fp, ds4_row_cursor from, ds4_row_cursor to,
+                          uint64_t bytes, char *err, size_t errlen);
+int ds4_session_load_head(ds4_session *s, FILE *fp, uint64_t bytes,
+                          const int *tokens, uint32_t n_tokens,
+                          char *err, size_t errlen);
+
+/* SHA-256 of what makes saved state differ for the same tokens: the payload
+ * ABI, model variant and quant, the GGUF header, the rotary (YaRN) table,
+ * and the steering scales and vectors.  Kernels and prefill schedule are not
+ * covered.  Steering is read at call time: ds4_session_set_directional_
+ * steering_ffn changes it without invalidating saved state, so compute the
+ * identity again after a live change.  Qwen3.8 GPU builds only; else 1. */
+int ds4_engine_state_identity(ds4_engine *e, uint8_t out[32], char *err, size_t errlen);
+
 #endif
