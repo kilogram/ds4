@@ -720,11 +720,17 @@ int ds4_kvstore_store_len(const ds4_kvstore *kc, int tokens) {
     return tokens;
 }
 
-int ds4_kvstore_chat_anchor_pos(const ds4_kvstore *kc,
-                                const ds4_tokens *prompt,
-                                int user_token_id,
-                                int assistant_token_id) {
-    if (!prompt || user_token_id < 0 || assistant_token_id < 0) return -1;
+static bool kv_cache_tokens_at(const ds4_tokens *t, int pos, const ds4_tokens *seq) {
+    if (pos + seq->len > t->len) return false;
+    return memcmp(t->v + pos, seq->v, (size_t)seq->len * sizeof(seq->v[0])) == 0;
+}
+
+int ds4_kvstore_chat_anchor_pos_seq(const ds4_kvstore *kc,
+                                    const ds4_tokens *prompt,
+                                    const ds4_tokens *user_marker,
+                                    const ds4_tokens *assistant_marker) {
+    if (!prompt || !user_marker || !assistant_marker ||
+        user_marker->len <= 0 || assistant_marker->len <= 0) return -1;
 
     /* Cold checkpoints maximize reuse across independent agent sessions.  The
      * stable rendered chat prefix is everything before the user message that
@@ -732,11 +738,20 @@ int ds4_kvstore_chat_anchor_pos(const ds4_kvstore *kc,
      * first, so use the last user marker before the first assistant marker. */
     int last_user = -1;
     for (int i = 0; i < prompt->len; i++) {
-        const int token = prompt->v[i];
-        if (token == assistant_token_id) break;
-        if (token == user_token_id) last_user = i;
+        if (kv_cache_tokens_at(prompt, i, assistant_marker)) break;
+        if (kv_cache_tokens_at(prompt, i, user_marker)) last_user = i;
     }
     return last_user >= kc->opt.min_tokens ? last_user : -1;
+}
+
+int ds4_kvstore_chat_anchor_pos(const ds4_kvstore *kc,
+                                const ds4_tokens *prompt,
+                                int user_token_id,
+                                int assistant_token_id) {
+    if (user_token_id < 0 || assistant_token_id < 0) return -1;
+    const ds4_tokens user = {.v = &user_token_id, .len = 1};
+    const ds4_tokens assistant = {.v = &assistant_token_id, .len = 1};
+    return ds4_kvstore_chat_anchor_pos_seq(kc, prompt, &user, &assistant);
 }
 
 static int kv_cache_continued_step(const ds4_kvstore *kc) {

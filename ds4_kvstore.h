@@ -136,6 +136,12 @@ int ds4_kvstore_chat_anchor_pos(const ds4_kvstore *kc,
                                 const ds4_tokens *prompt,
                                 int user_token_id,
                                 int assistant_token_id);
+/* The same anchor for chat formats that write a role as a token sequence
+ * (ChatML: <|im_start|> followed by the role name) and have no role token. */
+int ds4_kvstore_chat_anchor_pos_seq(const ds4_kvstore *kc,
+                                    const ds4_tokens *prompt,
+                                    const ds4_tokens *user_marker,
+                                    const ds4_tokens *assistant_marker);
 int ds4_kvstore_continued_store_target(const ds4_kvstore *kc, int live_tokens);
 void ds4_kvstore_note_store(ds4_kvstore *kc, int tokens);
 int ds4_kvstore_suppress_continued_store(ds4_kvstore *kc, int tokens);
