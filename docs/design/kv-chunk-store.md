@@ -571,9 +571,10 @@ Done:
 
 - Metrics (577c01c, c550cb8, f4a65b8), branch `wip/kvchunk-metrics` on
   `kilogram/metrics`: `ds4_kv_chunk_*` series for saves, bytes written,
-  reclaim, loads, replayed tokens, time, and store size.
-  `tests/test_metrics.c` renders and checks each one. `kilogram/check`
-  passes on f4a65b8. No GPU run yet. See "Decisions in the metrics".
+  reclaim, loads, restored, replayed and prefilled tokens, time, and
+  store size. `tests/test_metrics.c` renders and checks each one.
+  `kilogram/check` passes on f4a65b8. No GPU run yet. See "Decisions in
+  the metrics".
 
 Known limits from the test pass (accepted, not fixed):
 
@@ -668,14 +669,16 @@ Decisions in the metrics:
    | `ds4_kv_chunk_save_failures_total` | counter | | saves that committed nothing |
    | `ds4_kv_chunk_written_bytes_total` | counter | `file`: chunk, head | sizes of the files saves committed |
    | `ds4_kv_chunk_reclaimed_files_total` | counter | | files the reclaim deleted |
-   | `ds4_kv_chunk_save_seconds_total` | counter | | save time, failed saves included |
+   | `ds4_kv_chunk_save_seconds_total` | counter | `trigger` | save time, failed saves included |
    | `ds4_kv_chunk_loads_total` | counter | `status`: hit, miss, failed | loads |
+   | `ds4_kv_chunk_restored_tokens_total` | counter | | `head_end` of each hit: tokens the loaded state covers |
    | `ds4_kv_chunk_replayed_tokens_total` | counter | | `n_tokens - head_end` of each hit |
+   | `ds4_kv_chunk_prefilled_tokens_total` | counter | | prompt tokens minus `head_end` of each load, hit or miss |
    | `ds4_kv_chunk_load_seconds_total` | counter | | load time |
    | `ds4_kv_chunk_store_bytes` | gauge | `file`: chunk, head | bytes counted against the budgets |
    | `ds4_kv_chunk_store_entries` | gauge | | chunk files in the index |
 
-   With every label value seen, that is 18 series.
+   With every label value seen, that is 24 series.
 2. The tokens a hit loads from disk have no new series. They are
    `ds4_reused_tokens_by_source_total{source="disk-chunk"}`, which
    counts at prompt completion. A request that fails in prefill after a
@@ -690,7 +693,14 @@ Decisions in the metrics:
    Labeled series appear at their first event, as `ds4_requests_total`
    does.
 6. The mean save time is the seconds over saves plus failures. The times
-   are the ones the log lines print.
+   are the ones the log lines print. The seconds carry the `trigger`,
+   a failed save included. The failures have no label, so the mean of one
+   trigger is exact only while no save of it failed.
+7. `ds4_kv_chunk_prefilled_tokens_total` adds the prompt length minus
+   `head_end` for each load, also for a miss and a failure. A miss
+   counts the whole prompt. A request that fails in prefill after the
+   load still counts. The server feeds it at the load, from the
+   request prompt on a miss and from the loaded prompt on a hit.
 
 Found in the metrics:
 

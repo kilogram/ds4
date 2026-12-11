@@ -17,6 +17,8 @@ typedef struct {
     uint64_t count;
     /* Optional per-reason sum (e.g. tokens reused per cache source). */
     uint64_t value;
+    /* Optional per-reason time sum (KV chunk save seconds per trigger). */
+    double seconds;
 } metrics_reason;
 
 #define DS4_METRICS_BUCKETS 9
@@ -50,9 +52,11 @@ typedef struct {
     uint64_t kvchunk_save_failures_total;
     uint64_t kvchunk_chunk_bytes_total, kvchunk_head_bytes_total;
     uint64_t kvchunk_reclaimed_files_total;
-    double kvchunk_save_seconds_total;
+    metrics_reason kvchunk_save_time[DS4_METRICS_REASONS_MAX];  /* by trigger, failed saves too */
     metrics_reason kvchunk_loads[DS4_METRICS_REASONS_MAX];  /* by status */
+    uint64_t kvchunk_restored_tokens_total;
     uint64_t kvchunk_replayed_tokens_total;
+    uint64_t kvchunk_prefilled_tokens_total;
     double kvchunk_load_seconds_total;
     uint64_t kvchunk_store_chunk_bytes, kvchunk_store_head_bytes;
     uint64_t kvchunk_store_entries;
@@ -77,6 +81,7 @@ static metrics_reason *metrics_reason_add(metrics_reason *arr,
             snprintf(arr[i].name, sizeof(arr[i].name), "%s", name);
             arr[i].count = 1;
             arr[i].value = 0;
+            arr[i].seconds = 0;
             return &arr[i];
         }
         if (!strcmp(arr[i].name, name)) {
@@ -184,24 +189,27 @@ void ds4_metrics_kv_chunk_saved(const char *trigger, uint64_t chunk_bytes,
     g_server_metrics.kvchunk_chunk_bytes_total += chunk_bytes;
     g_server_metrics.kvchunk_head_bytes_total += head_bytes;
     g_server_metrics.kvchunk_reclaimed_files_total += files_deleted;
-    g_server_metrics.kvchunk_save_seconds_total += seconds;
+    metrics_reason_add(g_server_metrics.kvchunk_save_time, trigger)->seconds += seconds;
     pthread_mutex_unlock(&g_server_metrics.mu);
 }
 
-void ds4_metrics_kv_chunk_save_failed(uint64_t files_deleted, double seconds) {
+void ds4_metrics_kv_chunk_save_failed(const char *trigger, uint64_t files_deleted,
+                                      double seconds) {
     pthread_mutex_lock(&g_server_metrics.mu);
     g_server_metrics.kvchunk_save_failures_total++;
     g_server_metrics.kvchunk_reclaimed_files_total += files_deleted;
-    g_server_metrics.kvchunk_save_seconds_total += seconds;
+    metrics_reason_add(g_server_metrics.kvchunk_save_time, trigger)->seconds += seconds;
     pthread_mutex_unlock(&g_server_metrics.mu);
 }
 
-void ds4_metrics_kv_chunk_load_done(const char *status, uint64_t replayed_tokens,
-                                    double seconds) {
+void ds4_metrics_kv_chunk_load_done(const char *status,
+                                    const ds4_metrics_kv_chunk_load *load) {
     pthread_mutex_lock(&g_server_metrics.mu);
     metrics_reason_add(g_server_metrics.kvchunk_loads, status);
-    g_server_metrics.kvchunk_replayed_tokens_total += replayed_tokens;
-    g_server_metrics.kvchunk_load_seconds_total += seconds;
+    g_server_metrics.kvchunk_restored_tokens_total += load->restored_tokens;
+    g_server_metrics.kvchunk_replayed_tokens_total += load->replayed_tokens;
+    g_server_metrics.kvchunk_prefilled_tokens_total += load->prefilled_tokens;
+    g_server_metrics.kvchunk_load_seconds_total += load->seconds;
     pthread_mutex_unlock(&g_server_metrics.mu);
 }
 
@@ -390,9 +398,13 @@ char *ds4_metrics_render(int ctx_limit_tokens,
                   "# TYPE ds4_kv_chunk_reclaimed_files_total counter\n");
     mbuf_printf(&b, "ds4_kv_chunk_reclaimed_files_total %llu\n",
                 (unsigned long long)snap.kvchunk_reclaimed_files_total);
-    mbuf_puts(&b, "# HELP ds4_kv_chunk_save_seconds_total Wall time of KV chunk store saves, failed ones included\n"
+    mbuf_puts(&b, "# HELP ds4_kv_chunk_save_seconds_total Wall time of KV chunk store saves, failed ones included, by trigger\n"
                   "# TYPE ds4_kv_chunk_save_seconds_total counter\n");
-    mbuf_printf(&b, "ds4_kv_chunk_save_seconds_total %.3f\n", snap.kvchunk_save_seconds_total);
+    for (int i = 0; i < DS4_METRICS_REASONS_MAX; i++) {
+        if (!snap.kvchunk_save_time[i].name[0]) break;
+        mbuf_printf(&b, "ds4_kv_chunk_save_seconds_total{trigger=\"%s\"} %.3f\n",
+                    snap.kvchunk_save_time[i].name, snap.kvchunk_save_time[i].seconds);
+    }
     mbuf_puts(&b, "# HELP ds4_kv_chunk_loads_total KV chunk store loads, by status\n"
                   "# TYPE ds4_kv_chunk_loads_total counter\n");
     for (int i = 0; i < DS4_METRICS_REASONS_MAX; i++) {
@@ -401,10 +413,18 @@ char *ds4_metrics_render(int ctx_limit_tokens,
                     snap.kvchunk_loads[i].name,
                     (unsigned long long)snap.kvchunk_loads[i].count);
     }
+    mbuf_puts(&b, "# HELP ds4_kv_chunk_restored_tokens_total Tokens whose state a KV chunk store hit restored (head_end)\n"
+                  "# TYPE ds4_kv_chunk_restored_tokens_total counter\n");
+    mbuf_printf(&b, "ds4_kv_chunk_restored_tokens_total %llu\n",
+                (unsigned long long)snap.kvchunk_restored_tokens_total);
     mbuf_puts(&b, "# HELP ds4_kv_chunk_replayed_tokens_total Matched tokens a KV chunk store hit prefills again (n_tokens - head_end)\n"
                   "# TYPE ds4_kv_chunk_replayed_tokens_total counter\n");
     mbuf_printf(&b, "ds4_kv_chunk_replayed_tokens_total %llu\n",
                 (unsigned long long)snap.kvchunk_replayed_tokens_total);
+    mbuf_puts(&b, "# HELP ds4_kv_chunk_prefilled_tokens_total Prompt tokens a request prefills after its KV chunk store load, hit or miss (prompt_tokens - head_end)\n"
+                  "# TYPE ds4_kv_chunk_prefilled_tokens_total counter\n");
+    mbuf_printf(&b, "ds4_kv_chunk_prefilled_tokens_total %llu\n",
+                (unsigned long long)snap.kvchunk_prefilled_tokens_total);
     mbuf_puts(&b, "# HELP ds4_kv_chunk_load_seconds_total Wall time of KV chunk store loads\n"
                   "# TYPE ds4_kv_chunk_load_seconds_total counter\n");
     mbuf_printf(&b, "ds4_kv_chunk_load_seconds_total %.3f\n", snap.kvchunk_load_seconds_total);

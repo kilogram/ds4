@@ -12005,7 +12005,7 @@ static void kvchunk_save(server *s, server_slot *slot, ds4_kvchunk_trigger trigg
     free(map);
     const double secs = now_sec() - t0;
     if (!ok) {
-        ds4_metrics_kv_chunk_save_failed(r.files_deleted, secs);
+        ds4_metrics_kv_chunk_save_failed(kvchunk_trigger_name(trigger), r.files_deleted, secs);
         server_log(DS4_LOG_WARNING,
                    "ds4-server: kv chunk save failed slot=%d trigger=%s pos=%d: %s",
                    slot->id, kvchunk_trigger_name(trigger), pos, err);
@@ -12089,9 +12089,17 @@ static bool kvchunk_try_load(server *s, server_slot *slot, const request *req,
     if (st == DS4_KVCHUNK_STORE_HIT && r.tool_map_len)
         kvchunk_restore_tool_map(s, r.tool_map, r.tool_map_len);
     const double secs = now_sec() - t0;
-    ds4_metrics_kv_chunk_load_done(kvchunk_status_name(st),
-                                   st == DS4_KVCHUNK_STORE_HIT ? r.n_tokens - r.head_end : 0,
-                                   secs);
+    /* A miss or a failure leaves the request prompt as it is and head_end 0.
+     * A hit leaves the chain's tokens plus the tokenized rest in *effective. */
+    const bool hit = st == DS4_KVCHUNK_STORE_HIT;
+    const uint64_t prompt_len = (uint64_t)(hit ? effective->len : req->prompt.len);
+    const ds4_metrics_kv_chunk_load load = {
+        .restored_tokens = hit ? r.head_end : 0,
+        .replayed_tokens = hit ? r.n_tokens - r.head_end : 0,
+        .prefilled_tokens = prompt_len - (hit ? r.head_end : 0),
+        .seconds = secs,
+    };
+    ds4_metrics_kv_chunk_load_done(kvchunk_status_name(st), &load);
     server_log(st == DS4_KVCHUNK_STORE_FAILED ? DS4_LOG_WARNING : DS4_LOG_KVCACHE,
                "ds4-server: kv chunk load slot=%d status=%s n_tokens=%u head_end=%u "
                "text_len=%llu dropped=%zu %.1f ms%s%s",

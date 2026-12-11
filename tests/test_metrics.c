@@ -75,6 +75,9 @@ int main(void) {
     check_has(text, "ds4_kv_chunk_save_failures_total 0\n");
     check_has(text, "ds4_kv_chunk_written_bytes_total{file=\"chunk\"} 0\n");
     check_has(text, "ds4_kv_chunk_store_entries 0\n");
+    check_has(text, "ds4_kv_chunk_restored_tokens_total 0\n");
+    check_has(text, "ds4_kv_chunk_prefilled_tokens_total 0\n");
+    CHECK(strstr(text, "ds4_kv_chunk_save_seconds_total{") == NULL);
     CHECK(strstr(text, "ds4_kv_chunk_saves_total{") == NULL);
     CHECK(strstr(text, "ds4_kv_chunk_loads_total{") == NULL);
     free(text);
@@ -93,11 +96,17 @@ int main(void) {
     ds4_metrics_kv_chunk_saved("evict", 1000, 200, 2, 0.25);
     ds4_metrics_kv_chunk_saved("evict", 500, 0, 0, 0.25);
     ds4_metrics_kv_chunk_saved("turn-end", 0, 300, 1, 0.5); /* a head only */
-    ds4_metrics_kv_chunk_save_failed(3, 0.125);
-    ds4_metrics_kv_chunk_load_done("hit", 40, 0.5);
-    ds4_metrics_kv_chunk_load_done("miss", 0, 0.25);
-    ds4_metrics_kv_chunk_load_done("hit", 2, 0.25);
-    ds4_metrics_kv_chunk_load_done("failed", 0, 0.125);
+    ds4_metrics_kv_chunk_save_failed("evict", 3, 0.125);
+    {
+        const ds4_metrics_kv_chunk_load hit1 = { 1000, 40, 540, 0.5 };
+        const ds4_metrics_kv_chunk_load miss = { 0, 0, 300, 0.25 };
+        const ds4_metrics_kv_chunk_load hit2 = { 8000, 2, 50, 0.25 };
+        const ds4_metrics_kv_chunk_load failed = { 0, 0, 70, 0.125 };
+        ds4_metrics_kv_chunk_load_done("hit", &hit1);
+        ds4_metrics_kv_chunk_load_done("miss", &miss);
+        ds4_metrics_kv_chunk_load_done("hit", &hit2);
+        ds4_metrics_kv_chunk_load_done("failed", &failed);
+    }
     ds4_metrics_kv_chunk_store_size(10, 20, 3);
     ds4_metrics_kv_chunk_store_size(6000000000ull, 500, 4); /* gauges keep the last */
     text = ds4_metrics_render(-1, 0, NULL);
@@ -114,11 +123,16 @@ int main(void) {
         check_has(text, "# TYPE ds4_kv_chunk_reclaimed_files_total counter\n");
         check_has(text, "ds4_kv_chunk_reclaimed_files_total 6\n");
         check_has(text, "# TYPE ds4_kv_chunk_save_seconds_total counter\n");
-        check_has(text, "ds4_kv_chunk_save_seconds_total 1.125\n");
+        check_has(text, "ds4_kv_chunk_save_seconds_total{trigger=\"evict\"} 0.625\n");
+        check_has(text, "ds4_kv_chunk_save_seconds_total{trigger=\"turn-end\"} 0.500\n");
         check_has(text, "# TYPE ds4_kv_chunk_loads_total counter\n");
         check_has(text, "ds4_kv_chunk_loads_total{status=\"hit\"} 2\n");
         check_has(text, "ds4_kv_chunk_loads_total{status=\"miss\"} 1\n");
         check_has(text, "ds4_kv_chunk_loads_total{status=\"failed\"} 1\n");
+        check_has(text, "# TYPE ds4_kv_chunk_restored_tokens_total counter\n");
+        check_has(text, "ds4_kv_chunk_restored_tokens_total 9000\n");
+        check_has(text, "# TYPE ds4_kv_chunk_prefilled_tokens_total counter\n");
+        check_has(text, "ds4_kv_chunk_prefilled_tokens_total 960\n");
         check_has(text, "# TYPE ds4_kv_chunk_replayed_tokens_total counter\n");
         check_has(text, "ds4_kv_chunk_replayed_tokens_total 42\n");
         check_has(text, "# TYPE ds4_kv_chunk_load_seconds_total counter\n");

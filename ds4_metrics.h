@@ -67,12 +67,21 @@ void ds4_metrics_kv_chunk_saved(const char *trigger, uint64_t chunk_bytes,
                                 double seconds);
 
 /* A save that returned false.  Its reclaim may have deleted files. */
-void ds4_metrics_kv_chunk_save_failed(uint64_t files_deleted, double seconds);
+void ds4_metrics_kv_chunk_save_failed(const char *trigger, uint64_t files_deleted,
+                                      double seconds);
 
-/* Every load, whatever its status.  replayed_tokens: on a hit, the matched
- * tokens the session must prefill again (n_tokens - head_end); 0 otherwise. */
-void ds4_metrics_kv_chunk_load_done(const char *status, uint64_t replayed_tokens,
-                                    double seconds);
+/* What one load did, in tokens and time.  Each token field is 0 when the
+ * load was not a hit, except prefilled_tokens. */
+typedef struct {
+    uint64_t restored_tokens;   /* hit: head_end, the tokens the session state covers */
+    uint64_t replayed_tokens;   /* hit: n_tokens - head_end, matched but prefilled again */
+    uint64_t prefilled_tokens;  /* any status: prompt tokens - head_end, all prefilled */
+    double seconds;
+} ds4_metrics_kv_chunk_load;
+
+/* Every load, whatever its status. */
+void ds4_metrics_kv_chunk_load_done(const char *status,
+                                    const ds4_metrics_kv_chunk_load *load);
 
 /* The index totals after each store call that can change them (open, save,
  * load).  The caller samples them under the store's lock, so a scrape never
