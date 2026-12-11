@@ -47,6 +47,7 @@
 #include "ds4_image.h"
 #include "ds4_engram.h"
 #include "ds4_tp.h"
+#include "ds4_sha256.h"
 #if !defined(DS4_NO_GPU)
 #define DS4_HAS_DEEPSEEK41_GPU 1
 #endif
@@ -63183,6 +63184,11 @@ struct ds4_session {
     float *qwen4_verify_logits;
     uint64_t qwen4_spec_cycles;
     uint64_t qwen4_spec_accepted;
+    /* A row/head split load is open from ds4_session_load_rows_begin to the
+     * head load: rows [0, qwen4_row_load_end) are on the GPU while the graph
+     * stays at position 0.  ds4_session_invalidate closes it. */
+    bool qwen4_row_load_open;
+    uint32_t qwen4_row_load_end;
 #endif
     uint32_t glm_dense_cache_len;
     /* GLM MTP speculative state.  parent is the token that conditioned the
@@ -65662,7 +65668,6 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
     return 0;
 }
 
-#ifdef DS4_HAS_QWEN4_GPU
 /* Qwen3.8 session payload: header, tokens, logits, then per layer either the
  * GDN state + conv history (linear layers) or the live KV/indexer rows and
  * pooled block keys (attention layers, incl. the MTP block), then the PLE
@@ -65690,6 +65695,7 @@ static uint64_t qwen4_payload_ple_hist_bytes(void) {
     return (uint64_t)(DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM * DS4_N_EMBD * DS4_N_HC * sizeof(float);
 }
 
+#ifdef DS4_HAS_QWEN4_GPU
 static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows) {
     uint64_t bytes = sizeof(uint32_t);   /* mtp_rows */
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
@@ -65896,6 +65902,669 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
     return 0;
 }
 #endif
+
+/* Row/head split of the Qwen3.8 session state (docs/design/kv-chunk-store.md,
+ * phase 1).  Rows are the append-only per-token state of every attention layer
+ * except the MTP layer: K, V and indexer rows, block keys, and positions.  The
+ * head is the fixed-size state that is valid at one position only: logits,
+ * GDN state and conv history, PLE history, n-gram context and mrope delta.
+ *
+ * Guarantees:
+ *  1. Rows [0,a), [a,b), ..., [y,n), then head(n) with the tokens 0..n, leave
+ *     the session as ds4_session_load_payload of a full save at n does, with
+ *     one difference: the MTP predictor rows are zero and mtp_pos is 0.
+ *  2. The block keys of rows [from,to) are blocks [from/4, to/4).  Ranges
+ *     that meet compose: no block is missed or written twice, and a blob holds
+ *     only blocks whose 4 rows all exist.
+ *  3. A blob's size is arithmetic on the shape.  A save writes exactly that
+ *     many bytes and a load accepts no other count.
+ * The sizes, block ranges and headers build without a GPU, so the self-check
+ * of tests/test_qwen_state_split.c tests them on a CPU build. */
+#define DS4_QWEN4_ROWS_MAGIC 0x52565344u   /* "DSVR" */
+#define DS4_QWEN4_HEAD_MAGIC 0x48565344u   /* "DSVH" */
+#define DS4_QWEN4_SPLIT_VERSION 1u
+#define DS4_QWEN4_SPLIT_SHAPE_U32 8u       /* magic, version, family tag, 5 shape fields */
+#define DS4_QWEN4_ROWS_U32_FIELDS (DS4_QWEN4_SPLIT_SHAPE_U32 + 2u)   /* + from, to */
+#define DS4_QWEN4_HEAD_U32_FIELDS (DS4_QWEN4_SPLIT_SHAPE_U32 + 1u)   /* + pos */
+#define DS4_QWEN4_BLOCK_ROWS 4u            /* token rows pooled into one block key */
+#define DS4_QWEN4_POS_ROW_BYTES 16u        /* pos3: 4 slots of 4 bytes per row */
+
+static DS4_MAYBE_UNUSED uint32_t qwen4_split_block_first(uint32_t from) {
+    return from / DS4_QWEN4_BLOCK_ROWS;
+}
+
+/* Blocks [from/4, to/4): complete at to, and disjoint from [to/4, ...). */
+static uint32_t qwen4_split_block_count(uint32_t from, uint32_t to) {
+    return to / DS4_QWEN4_BLOCK_ROWS - from / DS4_QWEN4_BLOCK_ROWS;
+}
+
+static bool qwen4_split_layer_has_rows(uint32_t il) {
+    return !ds4_qwen4_layer_is_linear(il) && !ds4_qwen4_layer_is_nextn(il);
+}
+
+/* Bytes of one token row over all saved layers, its position included. */
+static uint64_t qwen4_split_token_bytes(void) {
+    uint64_t bytes = DS4_QWEN4_POS_ROW_BYTES;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (qwen4_split_layer_has_rows(il)) {
+            bytes += 2u * qwen4_payload_kv_bytes(1u) + qwen4_payload_ik_bytes(1u);
+        }
+    }
+    return bytes;
+}
+
+/* Bytes of one block key over all saved layers. */
+static uint64_t qwen4_split_block_bytes(void) {
+    uint64_t bytes = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (qwen4_split_layer_has_rows(il)) bytes += qwen4_payload_block_key_bytes(DS4_QWEN4_BLOCK_ROWS);
+    }
+    return bytes;
+}
+
+static uint64_t qwen4_rows_header_bytes(void) {
+    return (uint64_t)DS4_QWEN4_ROWS_U32_FIELDS * sizeof(uint32_t);
+}
+
+/* Exact size of the rows blob of [from, to); 0 when from > to. */
+static uint64_t qwen4_rows_blob_bytes(uint32_t from, uint32_t to) {
+    if (from > to) return 0;
+    return qwen4_rows_header_bytes() +
+           (uint64_t)(to - from) * qwen4_split_token_bytes() +
+           (uint64_t)qwen4_split_block_count(from, to) * qwen4_split_block_bytes();
+}
+
+/* The head bytes that live on the host: the header, the logits (before the
+ * GPU spans), the n-gram context and the mrope delta (after them). */
+static uint64_t qwen4_head_host_bytes(void) {
+    return (uint64_t)DS4_QWEN4_HEAD_U32_FIELDS * sizeof(uint32_t) +
+           (uint64_t)DS4_N_VOCAB * sizeof(float) +
+           (uint64_t)DS4_MAX_PLE_NGRAM * sizeof(uint32_t) +
+           sizeof(uint32_t);
+}
+
+/* Exact size of a head blob; the same at every position. */
+static uint64_t qwen4_head_blob_bytes(void) {
+    uint64_t bytes = qwen4_head_host_bytes();
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (ds4_qwen4_layer_is_linear(il)) {
+            bytes += qwen4_payload_lin_state_bytes() + qwen4_payload_lin_hist_bytes();
+        }
+    }
+    return bytes + qwen4_payload_ple_hist_bytes();
+}
+
+static void qwen4_split_shape(uint32_t h[DS4_QWEN4_SPLIT_SHAPE_U32], uint32_t magic) {
+    h[0] = magic;
+    h[1] = DS4_QWEN4_SPLIT_VERSION;
+    h[2] = DS4_QWEN4_PAYLOAD_TAG;
+    h[3] = (uint32_t)(DS4_N_EMBD * DS4_N_HC);
+    h[4] = DS4_N_LAYER;
+    h[5] = DS4_N_HEAD_DIM;
+    h[6] = DS4_N_INDEXER_HEAD_DIM;
+    h[7] = DS4_N_VOCAB;
+}
+
+static DS4_MAYBE_UNUSED int qwen4_split_write_header(FILE *fp, uint32_t magic,
+                                                     const uint32_t *range, uint32_t n_range,
+                                                     char *err, size_t errlen) {
+    uint32_t h[DS4_QWEN4_SPLIT_SHAPE_U32];
+    qwen4_split_shape(h, magic);
+    for (uint32_t i = 0; i < DS4_QWEN4_SPLIT_SHAPE_U32; i++) {
+        if (payload_write_u32(fp, h[i], err, errlen) != 0) return 1;
+    }
+    for (uint32_t i = 0; i < n_range; i++) {
+        if (payload_write_u32(fp, range[i], err, errlen) != 0) return 1;
+    }
+    return 0;
+}
+
+/* Reads a blob header, rejects any field that differs from this build's
+ * shape, and returns the n_range range fields that follow. */
+static DS4_MAYBE_UNUSED int qwen4_split_read_header(FILE *fp, uint32_t magic,
+                                                    uint32_t *range, uint32_t n_range,
+                                                    uint64_t *remaining, char *err, size_t errlen) {
+    uint32_t want[DS4_QWEN4_SPLIT_SHAPE_U32];
+    qwen4_split_shape(want, magic);
+    for (uint32_t i = 0; i < DS4_QWEN4_SPLIT_SHAPE_U32; i++) {
+        uint32_t v;
+        if (payload_read_u32(fp, &v, remaining, err, errlen) != 0) return 1;
+        if (v == want[i]) continue;
+        payload_set_err(err, errlen,
+                        i == 0 ? "not a Qwen3.8 state blob of this kind" :
+                        i == 1 ? "unsupported Qwen3.8 state blob version" :
+                                 "state blob was written by a different model family or shape");
+        return 1;
+    }
+    for (uint32_t i = 0; i < n_range; i++) {
+        if (payload_read_u32(fp, &range[i], remaining, err, errlen) != 0) return 1;
+    }
+    return 0;
+}
+
+/* Checks the size first, so a truncated or padded blob fails before any read. */
+static DS4_MAYBE_UNUSED int qwen4_rows_read_header(FILE *fp, uint32_t from, uint32_t to, uint64_t bytes,
+                                                   uint64_t *remaining, char *err, size_t errlen) {
+    if (from > to || bytes != qwen4_rows_blob_bytes(from, to)) {
+        if (errlen != 0) {
+            snprintf(err, errlen, "row blob of %llu bytes does not match rows %u..%u",
+                     (unsigned long long)bytes, from, to);
+        }
+        return 1;
+    }
+    uint32_t range[2];
+    if (qwen4_split_read_header(fp, DS4_QWEN4_ROWS_MAGIC, range, 2u, remaining, err, errlen) != 0) return 1;
+    if (range[0] != from || range[1] != to) {
+        if (errlen != 0) {
+            snprintf(err, errlen, "row blob holds rows %u..%u, not %u..%u", range[0], range[1], from, to);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static DS4_MAYBE_UNUSED int qwen4_head_read_header(FILE *fp, uint32_t pos, uint64_t bytes,
+                                                   uint64_t *remaining, char *err, size_t errlen) {
+    if (bytes != qwen4_head_blob_bytes()) {
+        if (errlen != 0) {
+            snprintf(err, errlen, "head blob of %llu bytes, expected %llu",
+                     (unsigned long long)bytes, (unsigned long long)qwen4_head_blob_bytes());
+        }
+        return 1;
+    }
+    uint32_t blob_pos;
+    if (qwen4_split_read_header(fp, DS4_QWEN4_HEAD_MAGIC, &blob_pos, 1u, remaining, err, errlen) != 0) return 1;
+    if (blob_pos != pos) {
+        if (errlen != 0) snprintf(err, errlen, "head blob is for position %u, not %u", blob_pos, pos);
+        return 1;
+    }
+    return 0;
+}
+
+#ifdef DS4_HAS_QWEN4_GPU
+typedef struct {
+    ds4_gpu_tensor *tensor;
+    uint64_t offset;
+    uint64_t bytes;
+} qwen4_split_span;
+
+#define DS4_QWEN4_ROW_SPANS_MAX (4u * DS4_MAX_LAYER + 1u)
+#define DS4_QWEN4_HEAD_SPANS_MAX (2u * DS4_MAX_LAYER + 1u)
+
+/* Pre: from <= to.  The GPU spans of rows [from, to) in blob order: the one
+ * definition of the rows body, which save and load both walk. */
+static uint32_t qwen4_rows_spans(ds4_qwen4_gpu_graph *g, uint32_t from, uint32_t to,
+                                 qwen4_split_span out[DS4_QWEN4_ROW_SPANS_MAX]) {
+    const uint64_t n = to - from;
+    const uint64_t kv_row = qwen4_payload_kv_bytes(1u);
+    const uint64_t ik_row = qwen4_payload_ik_bytes(1u);
+    const uint64_t key_row = qwen4_payload_block_key_bytes(DS4_QWEN4_BLOCK_ROWS);
+    const uint64_t b0 = qwen4_split_block_first(from);
+    const uint64_t nb = qwen4_split_block_count(from, to);
+    uint32_t c = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (!qwen4_split_layer_has_rows(il)) continue;
+        out[c++] = (qwen4_split_span){ g->layer_k_cache[il], from * kv_row, n * kv_row };
+        out[c++] = (qwen4_split_span){ g->layer_v_cache[il], from * kv_row, n * kv_row };
+        out[c++] = (qwen4_split_span){ g->layer_ik_cache[il], from * ik_row, n * ik_row };
+        out[c++] = (qwen4_split_span){ g->layer_block_key[il], b0 * key_row, nb * key_row };
+    }
+    out[c++] = (qwen4_split_span){ g->pos3, (uint64_t)from * DS4_QWEN4_POS_ROW_BYTES,
+                                   n * DS4_QWEN4_POS_ROW_BYTES };
+    return c;
+}
+
+/* The GPU spans of the head in blob order.  They sit between the logits and
+ * the n-gram context (qwen4_head_host_bytes). */
+static uint32_t qwen4_head_spans(ds4_qwen4_gpu_graph *g, qwen4_split_span out[DS4_QWEN4_HEAD_SPANS_MAX]) {
+    uint32_t c = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (!ds4_qwen4_layer_is_linear(il)) continue;
+        out[c++] = (qwen4_split_span){ g->layer_lin_state[il], 0, qwen4_payload_lin_state_bytes() };
+        out[c++] = (qwen4_split_span){ g->layer_lin_hist[il], 0, qwen4_payload_lin_hist_bytes() };
+    }
+    out[c++] = (qwen4_split_span){ g->ple_hist, 0, qwen4_payload_ple_hist_bytes() };
+    return c;
+}
+
+/* Ties the span lists to the size arithmetic, which the store and the
+ * self-check use without a graph. */
+static int qwen4_split_check_layout(const qwen4_split_span *sp, uint32_t n, uint64_t fixed,
+                                    uint64_t expect, char *err, size_t errlen) {
+    uint64_t bytes = fixed;
+    for (uint32_t i = 0; i < n; i++) bytes += sp[i].bytes;
+    if (bytes == expect) return 0;
+    payload_set_err(err, errlen, "Qwen3.8 state layout does not match its computed size");
+    return 1;
+}
+
+static int qwen4_split_write_spans(FILE *fp, const qwen4_split_span *sp, uint32_t n,
+                                   char *err, size_t errlen) {
+    uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    int rc = 0;
+    for (uint32_t i = 0; rc == 0 && i < n; i++) {
+        rc = payload_write_tensor_span(fp, sp[i].tensor, sp[i].offset, sp[i].bytes,
+                                       buf, DS4_SESSION_IO_CHUNK, err, errlen);
+    }
+    free(buf);
+    return rc;
+}
+
+static int qwen4_split_read_spans(FILE *fp, const qwen4_split_span *sp, uint32_t n,
+                                  uint64_t *remaining, char *err, size_t errlen) {
+    uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    int rc = 0;
+    for (uint32_t i = 0; rc == 0 && i < n; i++) {
+        rc = payload_read_tensor_span(fp, sp[i].tensor, sp[i].offset, sp[i].bytes,
+                                      buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+    }
+    free(buf);
+    return rc;
+}
+
+/* Why the session state cannot be split now, or NULL.  The refusals of the
+ * full save, plus vision state, which the split does not carry. */
+static const char *qwen4_split_state_error(const ds4_session *s) {
+    if (!s->checkpoint_valid) return "session has no valid checkpoint to save";
+    if (s->qwen4_rewound || s->qwen4_graph.pos != (uint32_t)s->checkpoint.len) {
+        return "Qwen3.8 snapshot requires sync or eval after rewind";
+    }
+    if (ds4_session_has_vision_state(s)) return "a session with vision state is not saved";
+    return NULL;
+}
+
+static int qwen4_split_begin_save(ds4_session *s, FILE *fp, char *err, size_t errlen) {
+    const char *why = fp ? qwen4_split_state_error(s) : "invalid state blob save";
+    if (why) {
+        payload_set_err(err, errlen, why);
+        return 1;
+    }
+    if (ds4_gpu_synchronize() == 0) {
+        payload_set_err(err, errlen, "failed to synchronize accelerator before Qwen3.8 snapshot");
+        return 1;
+    }
+    return 0;
+}
+
+/* Pre: from <= to <= graph position.  Writes qwen4_rows_blob_bytes(from, to)
+ * bytes.  Rows below the position never change, so the blob is the same at
+ * every later position. */
+static int qwen4_session_save_rows(ds4_session *s, FILE *fp, uint32_t from, uint32_t to,
+                                   char *err, size_t errlen) {
+    if (qwen4_split_begin_save(s, fp, err, errlen) != 0) return 1;
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    if (from > to || to > g->pos) {
+        if (errlen != 0) snprintf(err, errlen, "rows %u..%u are outside the session (position %u)", from, to, g->pos);
+        return 1;
+    }
+    qwen4_split_span sp[DS4_QWEN4_ROW_SPANS_MAX];
+    const uint32_t n = qwen4_rows_spans(g, from, to, sp);
+    const uint32_t range[2] = { from, to };
+    if (qwen4_split_check_layout(sp, n, qwen4_rows_header_bytes(), qwen4_rows_blob_bytes(from, to),
+                                 err, errlen) != 0 ||
+        qwen4_split_write_header(fp, DS4_QWEN4_ROWS_MAGIC, range, 2u, err, errlen) != 0) {
+        return 1;
+    }
+    return qwen4_split_write_spans(fp, sp, n, err, errlen);
+}
+
+/* Pre: a state the full save accepts.  Writes qwen4_head_blob_bytes() bytes,
+ * valid at the graph position only. */
+static int qwen4_session_save_head(ds4_session *s, FILE *fp, char *err, size_t errlen) {
+    if (qwen4_split_begin_save(s, fp, err, errlen) != 0) return 1;
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    qwen4_split_span sp[DS4_QWEN4_HEAD_SPANS_MAX];
+    const uint32_t n = qwen4_head_spans(g, sp);
+    const uint32_t pos = g->pos;
+    if (qwen4_split_check_layout(sp, n, qwen4_head_host_bytes(), qwen4_head_blob_bytes(), err, errlen) != 0 ||
+        qwen4_split_write_header(fp, DS4_QWEN4_HEAD_MAGIC, &pos, 1u, err, errlen) != 0 ||
+        payload_write_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), err, errlen) != 0 ||
+        qwen4_split_write_spans(fp, sp, n, err, errlen) != 0) {
+        return 1;
+    }
+    for (uint32_t i = 0; i < DS4_MAX_PLE_NGRAM; i++) {
+        if (payload_write_u32(fp, (uint32_t)g->ple_prev[i], err, errlen) != 0) return 1;
+    }
+    return payload_write_u32(fp, (uint32_t)g->mrope_delta, err, errlen);
+}
+
+/* The MTP predictor at idx attends its rows [0, idx + T) whatever mtp_pos
+ * says, and qwen4_graph_reset does not clear them.  A load that does not
+ * restore those rows must zero them, or the predictor reads the previous
+ * transcript's rows. */
+static bool qwen4_graph_zero_nextn_rows(ds4_qwen4_gpu_graph *g) {
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (!ds4_qwen4_layer_is_nextn(il)) continue;
+        ds4_gpu_tensor *t[4] = {
+            g->layer_k_cache[il], g->layer_v_cache[il], g->layer_ik_cache[il], g->layer_block_key[il],
+        };
+        for (uint32_t j = 0; j < 4u; j++) {
+            if (!t[j]) return false;
+            const uint64_t bytes = ds4_gpu_tensor_bytes(t[j]);
+            if (bytes % sizeof(float) != 0 ||
+                ds4_gpu_tensor_fill_f32(t[j], 0.0f, bytes / sizeof(float)) == 0) {
+                return false;
+            }
+        }
+    }
+    return ds4_gpu_synchronize() != 0;
+}
+
+/* Every load failure ends here: the session is empty and invalid, never half
+ * loaded. */
+static void qwen4_split_load_fail(ds4_session *s) {
+    qwen4_graph_reset(&s->qwen4_graph);
+    ds4_session_invalidate(s);
+}
+
+/* A row load continues only while it is open and nothing has moved the
+ * session since begin: an eval or a full load sets a checkpoint. */
+static int qwen4_split_check_load_open(const ds4_session *s, char *err, size_t errlen) {
+    if (!s->qwen4_row_load_open) {
+        payload_set_err(err, errlen, "row load was not begun");
+        return 1;
+    }
+    if (s->checkpoint_valid || s->checkpoint.len != 0 || s->qwen4_graph.pos != 0) {
+        payload_set_err(err, errlen, "session changed during the row load");
+        return 1;
+    }
+    return 0;
+}
+
+/* Post: graph reset, MTP rows zero, the load open with no rows, the session
+ * invalid. */
+static int qwen4_session_load_rows_begin(ds4_session *s, char *err, size_t errlen) {
+    ds4_session_invalidate(s);
+    qwen4_graph_reset(&s->qwen4_graph);
+    if (!qwen4_graph_zero_nextn_rows(&s->qwen4_graph)) {
+        payload_set_err(err, errlen, "failed to clear the Qwen3.8 MTP rows");
+        qwen4_split_load_fail(s);
+        return 1;
+    }
+    s->qwen4_row_load_open = true;
+    s->qwen4_row_load_end = 0;
+    return 0;
+}
+
+/* Pre: the load is open and from is the end of the rows loaded so far.
+ * Post: rows [0, to) are loaded; or the session is reset and invalid. */
+static int qwen4_session_load_rows(ds4_session *s, FILE *fp, uint32_t from, uint32_t to, uint64_t bytes,
+                                   char *err, size_t errlen) {
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    uint64_t remaining = bytes;
+    qwen4_split_span sp[DS4_QWEN4_ROW_SPANS_MAX];
+    uint32_t n = 0;
+    if (!fp) {
+        payload_set_err(err, errlen, "invalid row load");
+        goto fail;
+    }
+    if (qwen4_split_check_load_open(s, err, errlen) != 0) goto fail;
+    if (from != s->qwen4_row_load_end) {
+        if (errlen != 0) {
+            snprintf(err, errlen, "row load expects rows from %u, not %u", s->qwen4_row_load_end, from);
+        }
+        goto fail;
+    }
+    if (to > g->ctx_cap || to > (uint32_t)s->ctx_size) {
+        payload_set_err(err, errlen, "row range is longer than this session's context");
+        goto fail;
+    }
+    if (qwen4_rows_read_header(fp, from, to, bytes, &remaining, err, errlen) != 0) goto fail;
+    n = qwen4_rows_spans(g, from, to, sp);
+    if (qwen4_split_check_layout(sp, n, qwen4_rows_header_bytes(), bytes, err, errlen) != 0 ||
+        qwen4_split_read_spans(fp, sp, n, &remaining, err, errlen) != 0) {
+        goto fail;
+    }
+    s->qwen4_row_load_end = to;
+    return 0;
+fail:
+    qwen4_split_load_fail(s);
+    return 1;
+}
+
+/* Pre: the load is open and n_tokens is the end of the loaded rows.
+ * Post: the session is valid at n_tokens with checkpoint = tokens, as after
+ * ds4_session_load_payload, except that the MTP rows are zero and mtp_pos is
+ * 0; or the session is reset and invalid. */
+static int qwen4_session_load_head(ds4_session *s, FILE *fp, uint64_t bytes,
+                                   const int *tokens, uint32_t n_tokens,
+                                   char *err, size_t errlen) {
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    uint64_t remaining = bytes;
+    qwen4_split_span sp[DS4_QWEN4_HEAD_SPANS_MAX];
+    uint32_t n = 0;
+    uint32_t mrope = 0;
+    if (!fp || (n_tokens != 0 && !tokens)) {
+        payload_set_err(err, errlen, "invalid head load");
+        goto fail;
+    }
+    if (qwen4_split_check_load_open(s, err, errlen) != 0) goto fail;
+    if (n_tokens != s->qwen4_row_load_end) {
+        if (errlen != 0) {
+            snprintf(err, errlen, "head load has %u tokens, the rows end at %u", n_tokens, s->qwen4_row_load_end);
+        }
+        goto fail;
+    }
+    for (uint32_t i = 0; i < n_tokens; i++) {
+        if (tokens[i] < 0 || tokens[i] >= (int)DS4_N_VOCAB) {
+            payload_set_err(err, errlen, "head load token id is outside the vocabulary");
+            goto fail;
+        }
+    }
+    if (qwen4_head_read_header(fp, n_tokens, bytes, &remaining, err, errlen) != 0) goto fail;
+    n = qwen4_head_spans(g, sp);
+    if (qwen4_split_check_layout(sp, n, qwen4_head_host_bytes(), bytes, err, errlen) != 0 ||
+        payload_read_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), &remaining, err, errlen) != 0 ||
+        qwen4_split_read_spans(fp, sp, n, &remaining, err, errlen) != 0) {
+        goto fail;
+    }
+    for (uint32_t i = 0; i < DS4_MAX_PLE_NGRAM; i++) {
+        uint32_t v;
+        if (payload_read_u32(fp, &v, &remaining, err, errlen) != 0) goto fail;
+        if (v >= DS4_N_VOCAB) {
+            payload_set_err(err, errlen, "head n-gram history is outside the vocabulary");
+            goto fail;
+        }
+        g->ple_prev[i] = (int)v;
+    }
+    if (payload_read_u32(fp, &mrope, &remaining, err, errlen) != 0) goto fail;
+    g->mrope_delta = (int32_t)mrope;
+
+    /* The commit matches qwen4_session_load_payload; begin already cleared
+     * the checkpoint, the MTP draft and the verifier snapshots. */
+    for (uint32_t i = 0; i < n_tokens; i++) token_vec_push(&s->checkpoint, tokens[i]);
+    g->pos = n_tokens;
+    g->mtp_pos = 0;
+    s->glm_mtp_have = 0;
+    s->glm_mtp_have2 = false;
+    s->qwen4_rewound = false;
+    s->qwen4_row_load_open = false;
+    s->qwen4_row_load_end = 0;
+    s->checkpoint_valid = true;
+    return 0;
+fail:
+    qwen4_split_load_fail(s);
+    return 1;
+}
+
+static void qwen4_identity_u32(ds4_sha256 *sha, uint32_t v) {
+    uint8_t b[4];
+    payload_put_u32(b, v);
+    ds4_sha256_update(sha, b, sizeof(b));
+}
+
+static void qwen4_identity_f32(ds4_sha256 *sha, float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    qwen4_identity_u32(sha, bits);
+}
+
+/* Hashes what makes the saved state differ for the same tokens, except the
+ * kernels and the prefill schedule (design note, tests 6 and 7).  It reads
+ * the engine's steering at call time; see ds4.h for the live setter. */
+static int qwen4_engine_state_identity(ds4_engine *e, uint8_t out[32], char *err, size_t errlen) {
+    static const char domain[] = "ds4 state identity 1";
+    if (!e->model.map || e->model.tensor_data_pos == 0 || e->model.tensor_data_pos > e->model.file_size) {
+        payload_set_err(err, errlen, "model header is not mapped");
+        return 1;
+    }
+    ds4_sha256 sha;
+    ds4_sha256_init(&sha);
+    ds4_sha256_update(&sha, domain, sizeof(domain));
+    qwen4_identity_u32(&sha, DS4_SESSION_PAYLOAD_VERSION);
+    qwen4_identity_u32(&sha, DS4_QWEN4_SPLIT_VERSION);
+    qwen4_identity_u32(&sha, DS4_QWEN4_PAYLOAD_TAG);
+    qwen4_identity_u32(&sha, (uint32_t)DS4_MODEL_VARIANT);
+    qwen4_identity_u32(&sha, (uint32_t)ds4_engine_routed_quant_bits(e));
+    /* The GGUF header: metadata, tokenizer, and every tensor's name, type and
+     * offset.  The tensor data is not hashed. */
+    qwen4_identity_u32(&sha, (uint32_t)(e->model.tensor_data_pos >> 32));
+    qwen4_identity_u32(&sha, (uint32_t)e->model.tensor_data_pos);
+    ds4_sha256_update(&sha, e->model.map, (size_t)e->model.tensor_data_pos);
+    /* DS4_QWEN4_YARN_FACTOR changes the rotary table, so every K row. */
+    for (uint32_t i = 0; i < 32u; i++) qwen4_identity_f32(&sha, g_qwen4_rope_freq[i]);
+    qwen4_identity_f32(&sha, g_qwen4_rope_mscale);
+    qwen4_identity_u32(&sha, g_qwen4_native_ctx);
+    qwen4_identity_u32(&sha, g_qwen4_rope_yarn ? 1u : 0u);
+    qwen4_identity_f32(&sha, e->directional_steering_attn_scale);
+    qwen4_identity_f32(&sha, e->directional_steering_ffn_scale);
+    if (e->directional_steering_attn_scale != 0.0f || e->directional_steering_ffn_scale != 0.0f) {
+        /* The same read as qwen4_graph_load_steering at session create. */
+        const char *path = e->directional_steering_file;
+        const uint64_t n = (uint64_t)directional_steering_layer_count() * DS4_N_EMBD;
+        float *dirs = n != 0 && path && path[0] ? xmalloc((size_t)n * sizeof(float)) : NULL;
+        if (!dirs || !read_f32_binary_file(path, dirs, n)) {
+            free(dirs);
+            payload_set_err(err, errlen, "cannot read the steering vectors for the state identity");
+            return 1;
+        }
+        ds4_sha256_update(&sha, dirs, (size_t)n * sizeof(float));
+        free(dirs);
+    }
+    ds4_sha256_final(&sha, out);
+    return 0;
+}
+#endif
+
+#define DS4_ROW_SPLIT_UNSUPPORTED "row and head split needs a local Qwen3.8 session on a GPU build"
+
+bool ds4_session_row_split_supported(ds4_session *s) {
+#ifdef DS4_HAS_QWEN4_GPU
+    return s && s->engine && !s->distributed && !s->engine->tp.active &&
+           ds4_session_is_qwen4(s) && s->qwen4_graph_ready;
+#else
+    (void)s;
+    return false;
+#endif
+}
+
+int ds4_session_row_cursor(ds4_session *s, ds4_row_cursor *out) {
+#ifdef DS4_HAS_QWEN4_GPU
+    if (out && ds4_session_row_split_supported(s) && !qwen4_split_state_error(s)) {
+        out->pos = s->qwen4_graph.pos;
+        return 0;
+    }
+#else
+    (void)s;
+    (void)out;
+#endif
+    return 1;
+}
+
+uint64_t ds4_session_rows_bytes(ds4_session *s, ds4_row_cursor from, ds4_row_cursor to) {
+    if (!ds4_session_row_split_supported(s)) return 0;
+    return qwen4_rows_blob_bytes(from.pos, to.pos);
+}
+
+uint64_t ds4_session_head_bytes(ds4_session *s) {
+    if (!ds4_session_row_split_supported(s)) return 0;
+    return qwen4_head_blob_bytes();
+}
+
+uint64_t ds4_session_row_bytes_per_token(ds4_session *s) {
+    if (!ds4_session_row_split_supported(s)) return 0;
+    return qwen4_split_token_bytes() + qwen4_split_block_bytes() / DS4_QWEN4_BLOCK_ROWS;
+}
+
+int ds4_session_save_rows(ds4_session *s, FILE *fp, ds4_row_cursor from, ds4_row_cursor to,
+                          char *err, size_t errlen) {
+#ifdef DS4_HAS_QWEN4_GPU
+    if (ds4_session_row_split_supported(s)) return qwen4_session_save_rows(s, fp, from.pos, to.pos, err, errlen);
+#else
+    (void)s;
+    (void)fp;
+    (void)from;
+    (void)to;
+#endif
+    payload_set_err(err, errlen, DS4_ROW_SPLIT_UNSUPPORTED);
+    return 1;
+}
+
+int ds4_session_save_head(ds4_session *s, FILE *fp, char *err, size_t errlen) {
+#ifdef DS4_HAS_QWEN4_GPU
+    if (ds4_session_row_split_supported(s)) return qwen4_session_save_head(s, fp, err, errlen);
+#else
+    (void)s;
+    (void)fp;
+#endif
+    payload_set_err(err, errlen, DS4_ROW_SPLIT_UNSUPPORTED);
+    return 1;
+}
+
+int ds4_session_load_rows_begin(ds4_session *s, char *err, size_t errlen) {
+#ifdef DS4_HAS_QWEN4_GPU
+    if (ds4_session_row_split_supported(s)) return qwen4_session_load_rows_begin(s, err, errlen);
+#else
+    (void)s;
+#endif
+    payload_set_err(err, errlen, DS4_ROW_SPLIT_UNSUPPORTED);
+    return 1;
+}
+
+int ds4_session_load_rows(ds4_session *s, FILE *fp, ds4_row_cursor from, ds4_row_cursor to,
+                          uint64_t bytes, char *err, size_t errlen) {
+#ifdef DS4_HAS_QWEN4_GPU
+    if (ds4_session_row_split_supported(s)) {
+        return qwen4_session_load_rows(s, fp, from.pos, to.pos, bytes, err, errlen);
+    }
+#else
+    (void)s;
+    (void)fp;
+    (void)from;
+    (void)to;
+    (void)bytes;
+#endif
+    payload_set_err(err, errlen, DS4_ROW_SPLIT_UNSUPPORTED);
+    return 1;
+}
+
+int ds4_session_load_head(ds4_session *s, FILE *fp, uint64_t bytes, const int *tokens, uint32_t n_tokens,
+                          char *err, size_t errlen) {
+#ifdef DS4_HAS_QWEN4_GPU
+    if (ds4_session_row_split_supported(s)) {
+        return qwen4_session_load_head(s, fp, bytes, tokens, n_tokens, err, errlen);
+    }
+#else
+    (void)s;
+    (void)fp;
+    (void)bytes;
+    (void)tokens;
+    (void)n_tokens;
+#endif
+    payload_set_err(err, errlen, DS4_ROW_SPLIT_UNSUPPORTED);
+    return 1;
+}
+
+int ds4_engine_state_identity(ds4_engine *e, uint8_t out[32], char *err, size_t errlen) {
+#ifdef DS4_HAS_QWEN4_GPU
+    if (e && out && ds4_model_is_qwen4()) return qwen4_engine_state_identity(e, out, err, errlen);
+#else
+    (void)e;
+    (void)out;
+#endif
+    payload_set_err(err, errlen, "state identity needs a Qwen3.8 engine on a GPU build");
+    return 1;
+}
 
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     if (!s || !fp || !s->checkpoint_valid) {
@@ -90299,6 +90968,10 @@ void ds4_session_invalidate(ds4_session *s) {
     s->checkpoint_images = NULL;
     s->checkpoint_image_count = 0;
     ds4_session_dspark_capture_invalidate(s);
+#ifdef DS4_HAS_QWEN4_GPU
+    s->qwen4_row_load_open = false;
+    s->qwen4_row_load_end = 0;
+#endif
 #ifndef DS4_NO_GPU
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (s->ds41_graph_ready) ds41_graph_reset(&s->ds41_graph);

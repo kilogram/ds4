@@ -134,6 +134,35 @@ Quantization variants may share compatible prefixes. Add
 Cache files contain prompt text and model state: treat the directory as
 private. It is disposable; stop the server before clearing it.
 
+### Chunk store (Qwen3.8)
+
+`--kv-chunk-store` selects an incremental store in `--kv-disk-dir`. It is off
+by default. A checkpoint file of the default store holds the whole session
+state, so a long conversation writes its prefix again on every save. The chunk
+store writes each token's rows once:
+
+```sh
+./ds4-server --rocm -m Qwen3.8-Flash-Next-Q4.gguf --ctx 100000 \
+  --kv-disk-dir /tmp/ds4-kv --kv-disk-space-mb 65536 --kv-chunk-store
+```
+
+- A chunk file (`.kvc`) holds the rows of a token range and names its parent
+  chunk. A head file (`.kvh`) holds the state that changes with every token.
+  Its size is fixed: about 114 MiB for Qwen3.8 Q4.
+- The server saves at the end of the system prompt, at the end of a turn, on
+  slot eviction and on shutdown. During a prefill it also cuts a chunk every
+  `--kv-cache-continued-interval-tokens` tokens; 0 disables these cuts.
+- A resume loads the chunks of the longest stored prefix and the nearest head
+  at or before its end, then prefills the tokens after that head again.
+- `--kv-disk-space-mb` is the budget. Heads get a quarter of it. The store
+  deletes the least recently used files first.
+- The store needs `--kv-disk-dir` and a Qwen3.8 session on a local GPU. For
+  any other session the server logs one warning and uses the default store.
+- The two stores do not read each other's files. Only one server may use a
+  directory.
+
+The design is in [design/kv-chunk-store.md](design/kv-chunk-store.md).
+
 ## Tool history and debugging
 
 For DeepSeek, the server preserves sampled DSML tool blocks and assigns
