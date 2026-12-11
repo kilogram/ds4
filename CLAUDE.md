@@ -7,6 +7,7 @@
 - Before you push a `kilogram/*` branch, see whether it merges with the
   others: `kilogram/merge --target <your-session> --local <branch>`
   ("Merge only" in `kilogram/README.md`).
+- On a merge conflict, follow "On a conflict" in `kilogram/README.md`.
 - `origin` is kilogram/ds4. Never push to `upstream`, `kyuz0` or
   `francosax`, and name `--repo kilogram/ds4` in every `gh` command that
   writes: inside a fork, `gh` picks the parent repository by default.

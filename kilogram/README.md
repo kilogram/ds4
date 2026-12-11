@@ -118,6 +118,31 @@ kilogram/merge --target merged-kvcache --local kilogram/kvcache
    `git rerere` on (kg's git config has it), a conflict seen before comes
    back with the old resolution staged. Review it. Other errors exit 2.
 
+## On a conflict
+
+`kilogram/merge` or `kilogram/release` names the branch that conflicts
+and the conflicted files. Fix the conflict in that branch, not in the
+merge.
+
+1. Find the target. For each feature branch merged before the
+   conflicting branch, list its own commits that change the conflicted
+   files:
+   `git log --oneline origin/kilogram/patches..<feature> -- <files>`.
+   If a feature has such commits, it is the target (rule 7 of
+   "Branches": the two become a chain). If no feature has them, the
+   target is `origin/kilogram/patches`.
+2. Brief the `branch-fixer` agent to rebase the conflicting branch onto
+   the target. Give it the branch, its worktree, the target sha and the
+   conflict output from the script.
+3. If `branch-fixer` returns `escalate` or `stopped`, stop and ask kg. Do
+   not resolve the conflict yourself.
+4. If it returns `resolved`, read each hunk it resolved. `git rerere` can
+   stage an old resolution without a conflict marker: read those too.
+5. Run `kilogram/merge --local <branch>`. When it passes, push the branch
+   with `--force-with-lease`.
+6. After a failed release, delete the `integrate` branch and close its
+   issue. Then run `kilogram/release` again.
+
 ## Moving the base
 
 1. Try it: `kilogram/release --dry-run --base kyuz0/main-gfx1151` after a
