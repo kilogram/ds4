@@ -569,6 +569,13 @@ Done:
   tests of the server's key helpers. It found no violation of a rule
   or of a stated guarantee.
 
+- Metrics (577c01c, c550cb8, f4a65b8), branch `wip/kvchunk-metrics` on
+  `kilogram/metrics`: `ds4_kv_chunk_*` series for saves, bytes written,
+  reclaim, loads, restored, replayed and prefilled tokens, time, and
+  store size. `tests/test_metrics.c` renders and checks each one.
+  `kilogram/check` passes on f4a65b8. No GPU run yet. See "Decisions in
+  the metrics".
+
 Known limits from the test pass (accepted, not fixed):
 
 1. After the clock steps back, a new save has the oldest mtime, so the
@@ -590,6 +597,9 @@ Next:
 4. Prod sets `--kv-cache-continued-interval-tokens 0`, so the chunk store
    would make no prefill cuts there. Decide the interval before a
    deploy turns the flag on.
+5. No test reads the `ds4_kv_chunk_*` series from a running server.
+   `tests/kvchunk_server_e2e.sh` could scrape `/metrics` and compare it
+   with the log lines it already parses.
 
 Decisions in the server wiring:
 
@@ -647,6 +657,85 @@ Found in the server wiring:
    the same gap: its cold chat-anchor checkpoint never fires on Qwen,
    and it falls back to a whole-prompt cold checkpoint. That is not
    changed here.
+
+Decisions in the metrics:
+
+1. The series are a new family. The old store's `ds4_kv_cache_stored*`
+   series have no labels and count other events, so none fits.
+
+   | series | type | labels | measures |
+   |---|---|---|---|
+   | `ds4_kv_chunk_saves_total` | counter | `trigger` | saves that succeeded; some write no file |
+   | `ds4_kv_chunk_save_failures_total` | counter | | saves that committed nothing |
+   | `ds4_kv_chunk_written_bytes_total` | counter | `file`: chunk, head | sizes of the files saves committed |
+   | `ds4_kv_chunk_reclaimed_files_total` | counter | | files the reclaim deleted |
+   | `ds4_kv_chunk_save_seconds_total` | counter | `trigger` | save time, failed saves included |
+   | `ds4_kv_chunk_loads_total` | counter | `status`: hit, miss, failed | loads |
+   | `ds4_kv_chunk_returns_total` | counter | `result`: new, end, shallow, miss | loads of a conversation against the end of its last save |
+   | `ds4_kv_chunk_restored_tokens_total` | counter | | `head_end` of each hit: tokens the loaded state covers |
+   | `ds4_kv_chunk_replayed_tokens_total` | counter | | `n_tokens - head_end` of each hit |
+   | `ds4_kv_chunk_prefilled_tokens_total` | counter | | prompt tokens minus `head_end` of each load, hit or miss |
+   | `ds4_kv_chunk_load_seconds_total` | counter | | load time |
+   | `ds4_kv_chunk_store_bytes` | gauge | `file`: chunk, head | bytes counted against the budgets |
+   | `ds4_kv_chunk_store_entries` | gauge | | chunk files in the index |
+
+   With every label value seen, that is 28 series.
+2. The tokens a hit loads from disk have no new series. They are
+   `ds4_reused_tokens_by_source_total{source="disk-chunk"}`, which
+   counts at prompt completion. A request that fails in prefill after a
+   hit is not counted there.
+3. The save result gives the chunk and head sizes apart. The log line
+   keeps their sum in `bytes=`.
+4. The size gauges are sampled under `kv_mu` at open and after each
+   save and load. The scrape takes no server lock, and a save can hold
+   `kv_mu` for seconds. `ds4_kvchunk_stats_get` walks the index once, in
+   memory.
+5. Unlabeled series render from the start, as 0 when the store is off.
+   Labeled series appear at their first event, as `ds4_requests_total`
+   does.
+6. The mean save time is the seconds over saves plus failures. The times
+   are the ones the log lines print. The seconds carry the `trigger`,
+   a failed save included. The failures have no label, so the mean of one
+   trigger is exact only while no save of it failed.
+7. `ds4_kv_chunk_prefilled_tokens_total` adds the prompt length minus
+   `head_end` for each load, also for a miss and a failure. A miss
+   counts the whole prompt. A request that fails in prefill after the
+   load still counts. The server feeds it at the load, from the
+   request prompt on a miss and from the loaded prompt on a hit.
+
+8. The load, saved and live-miss log lines carry `conv=` and `sys=`.
+   `sys` names the system part of the prompt: the tokens before the system
+   end. `conv` names the conversation: the tokens before the first
+   assistant marker that follows the first user marker. An id is the first
+   12 hex characters of SHA-256 over a salt and the SHA-256 of those token
+   ids. The salt is 32 random bytes made at each start, held in memory
+   and never logged, so an id names a conversation within one run only. A
+   prompt with no such boundary, and a raw completion, print `-`.
+9. A table of 1024 entries keeps the `end=` of the last save of each
+   `conv`. It is in memory, replaces the least recently used entry, and is
+   guarded by `kv_mu` like the saves and loads it serves. Each load line
+   prints `last=` from it, 0 if the conversation is not in it. The load
+   counts `ds4_kv_chunk_returns_total`: `new` when the conversation is not
+   in the table, `end` when `head_end` reaches `last`, `shallow` when it
+   restores less, and `miss` when it restores nothing. A failed load has
+   `head_end` 0. No id is a label value.
+10. The slot keeps the ids of the session it holds. A request replaces them
+   after the evict save, so an evict save logs the evicted session's ids.
+
+Found in the metrics:
+
+1. A write that fails is not counted in the written bytes: a failed
+   temp file, a chunk the commit rejects, a head the index rejects. These
+   paths are rare, and each logs a warning.
+2. The load time includes the wait for `inference_mu`, the tokenization
+   of the rest of the text, and the tool-map restore, as the log line
+   does. The save time starts after `inference_mu` is taken.
+3. A hit with `head_end == 0` counts as a hit and replays all of its
+   `n_tokens`.
+4. `ds4_kv_chunk_reclaimed_files_total` counts only the reclaim. The
+   files a load drops are not counted, because `files_dropped` also
+   counts files that were gone. The files the scan deletes at open are
+   only logged.
 
 Decisions in the file layer:
 

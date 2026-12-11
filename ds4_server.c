@@ -5,6 +5,8 @@
 #include "ds4_help.h"
 #include "ds4_kvstore.h"
 #include "ds4_kvchunk_store.h"
+#include "ds4_metrics.h"
+#include "ds4_sha256.h"
 #include "ds4_tp.h"
 #include "rax.h"
 
@@ -10150,6 +10152,35 @@ typedef struct {
     bool token_text_disk_key;
 } visible_live_state;
 
+/* Conversation identity for the chunk store's log lines and the return
+ * counter.  An id is the first 12 hex characters of SHA-256(salt || SHA-256
+ * of the prompt's token ids up to a boundary).  The salt is random per server
+ * start, in memory only, so an id names a conversation within one run and
+ * cannot be matched to a prompt.  The unsalted digest is never kept.
+ *   conv: tokens [0, first assistant marker after the first user marker), the
+ *         system part and the first user message.
+ *   sys:  tokens [0, system end), as kvchunk_system_end_pos finds it.
+ * "" means no id (no such boundary, or a raw completion); logs print "-". */
+#define KVCHUNK_SALT_LEN 32
+#define KVCHUNK_ID_LEN 12
+typedef struct {
+    char conv[KVCHUNK_ID_LEN + 1];
+    char sys[KVCHUNK_ID_LEN + 1];
+} kvchunk_ids;
+
+/* The last save end of each conversation, replaced least recently used.  Not
+ * persisted.  The server keeps one, guarded by kv_mu. */
+#define KVCHUNK_RETURNS_MAX 1024
+typedef struct {
+    char id[KVCHUNK_ID_LEN + 1];  /* "" is a free entry */
+    uint32_t last_end;
+    uint64_t used;                /* the table's clock at the last touch */
+} kvchunk_return_entry;
+typedef struct {
+    kvchunk_return_entry e[KVCHUNK_RETURNS_MAX];
+    uint64_t clock;
+} kvchunk_returns;
+
 struct server_slot {
     server *srv;
     int id;
@@ -10172,6 +10203,9 @@ struct server_slot {
     /* The chunk-store checkpoints of this session; under kv_mu.  NULL when
      * the chunk store is off. */
     ds4_kvchunk_chain *kvchunk_chain;
+    /* The ids of the conversation this slot's session serves, set by the
+     * slot's worker when a request binds to it.  Log lines only. */
+    kvchunk_ids conv_ids;
 
     job *assigned;
     job *running;
@@ -10303,6 +10337,10 @@ struct server {
     ds4_kvchunk_store *kvchunk;
     kv_cache_options kvchunk_opt;
     const ds4_kvchunk_chain **kvchunk_live; /* each slot's chain, for reclaim */
+    /* Salt of the conversation ids: random per start, in memory only. */
+    uint8_t kvchunk_salt[KVCHUNK_SALT_LEN];
+    /* The end of the last save of each conversation; under kv_mu. */
+    kvchunk_returns kvchunk_returns;
     tool_memory tool_mem;
     server_image_cache image_cache; /* Protected by inference_mu. */
     bool disable_exact_dsml_tool_replay;
@@ -11708,7 +11746,11 @@ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
  * Locks: inference_mu (recursive; prefill callbacks run under it), then
  * kv_mu around each store call.  The store has no lock of its own, and a
  * slot's chain changes only under kv_mu.  tool_mu is taken under
- * inference_mu only, never together with kv_mu. */
+ * inference_mu only, never together with kv_mu.  The metrics hooks take only
+ * ds4_metrics.c's own lock, which is a leaf: they may run under kv_mu.
+ *
+ * Metrics: each save or load line has a hook at its site with the same
+ * numbers, and each store call samples the index size under kv_mu. */
 
 static uint64_t kvchunk_rows_bytes(void *ss, uint32_t from, uint32_t to) {
     return ds4_session_rows_bytes(ss, (ds4_row_cursor){from}, (ds4_row_cursor){to});
@@ -11809,6 +11851,7 @@ static bool kvchunk_open(server *s, const char *dir, uint64_t budget_mb,
     }
     ds4_kvchunk_stats st;
     ds4_kvchunk_stats_get(ds4_kvchunk_store_index(s->kvchunk), &st);
+    ds4_metrics_kv_chunk_store_size(st.chunk_bytes, st.head_bytes, st.entries);
     server_log(DS4_LOG_DEFAULT,
                "ds4-server: kv chunk store dir=%s chunk_budget=%llu MiB head_budget=%llu MiB "
                "entries=%zu heads=%zu foreign=%zu cut_interval=%d",
@@ -11816,6 +11859,14 @@ static bool kvchunk_open(server *s, const char *dir, uint64_t budget_mb,
                (unsigned long long)(cfg.head_budget >> 20),
                st.entries, st.heads, st.foreign, opt.continued_interval_tokens);
     return true;
+}
+
+/* Give the metrics the index totals after a save or load.  The caller holds
+ * kv_mu, which guards the index; the scrape takes no server lock. */
+static void kvchunk_sample_size(server *s) {
+    ds4_kvchunk_stats st;
+    ds4_kvchunk_stats_get(ds4_kvchunk_store_index(s->kvchunk), &st);
+    ds4_metrics_kv_chunk_store_size(st.chunk_bytes, st.head_bytes, st.entries);
 }
 
 /* The text key of a save at tokens [0, base + n): the request's first
@@ -11903,6 +11954,104 @@ static int kvchunk_system_end(server *s, const ds4_tokens *prompt, const char **
     ds4_tokens_free(&user);
     ds4_tokens_free(&assistant);
     return pos;
+}
+
+static const char *kvchunk_id_str(const char *id) { return id[0] ? id : "-"; }
+
+/* The id of tokens[0, n): see kvchunk_ids. */
+static void kvchunk_id_make(const uint8_t salt[KVCHUNK_SALT_LEN], const int *tokens, int n,
+                            char out[KVCHUNK_ID_LEN + 1]) {
+    uint8_t plain[32], salted[32];
+    ds4_sha256 sha;
+    ds4_sha256_init(&sha);
+    ds4_sha256_update(&sha, tokens, (size_t)n * sizeof(*tokens));
+    ds4_sha256_final(&sha, plain);
+    ds4_sha256_init(&sha);
+    ds4_sha256_update(&sha, salt, KVCHUNK_SALT_LEN);
+    ds4_sha256_update(&sha, plain, sizeof(plain));
+    ds4_sha256_final(&sha, salted);
+    for (int i = 0; i < KVCHUNK_ID_LEN / 2; i++)
+        snprintf(out + 2 * i, 3, "%02x", salted[i]);
+}
+
+/* The ids of a prompt.  A boundary that does not exist, or lies at token 0,
+ * leaves its id empty. */
+static kvchunk_ids kvchunk_prompt_ids(const uint8_t salt[KVCHUNK_SALT_LEN],
+                                      const ds4_tokens *prompt, const ds4_tokens *user,
+                                      const ds4_tokens *assistant) {
+    kvchunk_ids ids = {{0}};
+    int first_user = -1, conv_end = -1;
+    for (int i = 0; i < prompt->len && conv_end < 0; i++) {
+        if (first_user < 0) {
+            if (kvchunk_tokens_at(prompt, i, user)) first_user = i;
+        } else if (kvchunk_tokens_at(prompt, i, assistant)) {
+            conv_end = i;
+        }
+    }
+    if (conv_end > 0) kvchunk_id_make(salt, prompt->v, conv_end, ids.conv);
+    const char *why;
+    const int sys_end = kvchunk_system_end_pos(prompt, user, assistant, 1, &why);
+    if (sys_end > 0) kvchunk_id_make(salt, prompt->v, sys_end, ids.sys);
+    return ids;
+}
+
+/* The ids of a request.  A raw completion has no conversation boundaries. */
+static kvchunk_ids kvchunk_request_ids(server *s, const request *req) {
+    if (req->kind == REQ_COMPLETION) return (kvchunk_ids){{0}};
+    ds4_tokens user = {0}, assistant = {0};
+    ds4_tokenize_rendered_chat(s->engine, KVCHUNK_USER_MARKER, &user);
+    ds4_tokenize_rendered_chat(s->engine, KVCHUNK_ASSISTANT_MARKER, &assistant);
+    const kvchunk_ids ids = kvchunk_prompt_ids(s->kvchunk_salt, &req->prompt, &user, &assistant);
+    ds4_tokens_free(&user);
+    ds4_tokens_free(&assistant);
+    return ids;
+}
+
+/* Fill the salt from the OS.  false when it cannot: the server must not
+ * start with a guessable salt. */
+static bool kvchunk_salt_make(uint8_t salt[KVCHUNK_SALT_LEN]) {
+    FILE *fp = fopen("/dev/urandom", "rb");
+    if (!fp) return false;
+    const bool ok = fread(salt, 1, KVCHUNK_SALT_LEN, fp) == KVCHUNK_SALT_LEN;
+    fclose(fp);
+    return ok;
+}
+
+/* The last save end of the conversation id.  false when it is not in the
+ * table, or has no id.  A hit counts as a use. */
+static bool kvchunk_returns_get(kvchunk_returns *t, const char *id, uint32_t *last_end) {
+    if (!id[0]) return false;
+    for (int i = 0; i < KVCHUNK_RETURNS_MAX; i++) {
+        if (strcmp(t->e[i].id, id) != 0) continue;
+        t->e[i].used = ++t->clock;
+        *last_end = t->e[i].last_end;
+        return true;
+    }
+    return false;
+}
+
+/* Record end as the conversation's last save end.  A new conversation takes
+ * the free or least recently used entry.  No id: no change. */
+static void kvchunk_returns_put(kvchunk_returns *t, const char *id, uint32_t end) {
+    if (!id[0]) return;
+    int slot = 0;
+    for (int i = 0; i < KVCHUNK_RETURNS_MAX; i++) {
+        if (strcmp(t->e[i].id, id) == 0) { slot = i; break; }
+        if (t->e[i].used < t->e[slot].used) slot = i;
+    }
+    snprintf(t->e[slot].id, sizeof(t->e[slot].id), "%s", id);
+    t->e[slot].last_end = end;
+    t->e[slot].used = ++t->clock;
+}
+
+/* How a load attempt of a conversation ended against its last save end.
+ * head_end is 0 unless the load hit.  new: the conversation has no entry.
+ * end: the load restored to the last end or past it.  shallow: it restored
+ * less.  miss: it restored nothing. */
+static const char *kvchunk_return_result(bool known, uint32_t last_end, uint32_t head_end) {
+    if (!known) return "new";
+    if (head_end >= last_end) return "end";
+    return head_end > 0 ? "shallow" : "miss";
 }
 
 static const char *kvchunk_trigger_name(ds4_kvchunk_trigger t) {
@@ -12004,22 +12153,30 @@ static void kvchunk_save(server *s, server_slot *slot, ds4_kvchunk_trigger trigg
     const double t0 = now_sec();
     pthread_mutex_lock(&s->kv_mu);
     const bool ok = ds4_kvchunk_store_save(s->kvchunk, &a, &r, err, sizeof(err));
+    if (ok) kvchunk_returns_put(&s->kvchunk_returns, slot->conv_ids.conv, r.end);
+    kvchunk_sample_size(s);
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
     free(map);
+    const double secs = now_sec() - t0;
     if (!ok) {
+        ds4_metrics_kv_chunk_save_failed(kvchunk_trigger_name(trigger), r.files_deleted, secs);
         server_log(DS4_LOG_WARNING,
                    "ds4-server: kv chunk save failed slot=%d trigger=%s pos=%d: %s",
                    slot->id, kvchunk_trigger_name(trigger), pos, err);
         return;
     }
+    ds4_metrics_kv_chunk_saved(kvchunk_trigger_name(trigger), r.chunk_bytes_written,
+                               r.head_bytes_written, r.files_deleted, secs);
     server_log(DS4_LOG_KVCACHE,
                "ds4-server: kv chunk saved slot=%d trigger=%s kind=%s start=%u end=%u "
-               "bytes=%llu head=%s key=%s deleted=%zu %.1f ms",
+               "bytes=%llu head=%s key=%s deleted=%zu conv=%s sys=%s %.1f ms",
                slot->id, kvchunk_trigger_name(trigger), kvchunk_kind_name(r.kind),
-               r.start, r.end, (unsigned long long)r.bytes_written,
+               r.start, r.end,
+               (unsigned long long)(r.chunk_bytes_written + r.head_bytes_written),
                r.head_written ? "yes" : "no", text && r.chunk_written ? "yes" : "no",
-               r.files_deleted, (now_sec() - t0) * 1000.0);
+               r.files_deleted, kvchunk_id_str(slot->conv_ids.conv),
+               kvchunk_id_str(slot->conv_ids.sys), secs * 1000.0);
 }
 
 /* Save the whole live session, keyed by the visible transcript the client
@@ -12049,7 +12206,7 @@ static void kvchunk_save_current(server *s, server_slot *slot, ds4_kvchunk_trigg
  * failed load leaves the session invalidated and the chain empty, and is a
  * miss: full prefill. */
 static bool kvchunk_try_load(server *s, server_slot *slot, const request *req,
-                             ds4_tokens *effective, int *cached,
+                             const kvchunk_ids *ids, ds4_tokens *effective, int *cached,
                              kvchunk_text_anchor *anchor) {
     /* Raw token completions have no text key. */
     if (req->kind == REQ_COMPLETION || !req->prompt_text) return false;
@@ -12066,6 +12223,11 @@ static bool kvchunk_try_load(server *s, server_slot *slot, const request *req,
         ds4_kvchunk_store_load(s->kvchunk, slot->session, slot->kvchunk_chain,
                                text, text_len, (uint64_t)time(NULL), &r, err, sizeof(err));
     if (st == DS4_KVCHUNK_STORE_FAILED) ds4_kvchunk_chain_reset(slot->kvchunk_chain);
+    uint32_t last_end = 0;
+    const bool known = kvchunk_returns_get(&s->kvchunk_returns, ids->conv, &last_end);
+    const char *return_result = kvchunk_return_result(
+        known, last_end, st == DS4_KVCHUNK_STORE_HIT ? r.head_end : 0);
+    kvchunk_sample_size(s);
     pthread_mutex_unlock(&s->kv_mu);
     if (st == DS4_KVCHUNK_STORE_FAILED) ds4_session_invalidate(slot->session);
     if (st == DS4_KVCHUNK_STORE_HIT) {
@@ -12086,11 +12248,25 @@ static bool kvchunk_try_load(server *s, server_slot *slot, const request *req,
     pthread_mutex_unlock(&s->inference_mu);
     if (st == DS4_KVCHUNK_STORE_HIT && r.tool_map_len)
         kvchunk_restore_tool_map(s, r.tool_map, r.tool_map_len);
+    const double secs = now_sec() - t0;
+    /* A miss or a failure leaves the request prompt as it is and head_end 0.
+     * A hit leaves the chain's tokens plus the tokenized rest in *effective. */
+    const bool hit = st == DS4_KVCHUNK_STORE_HIT;
+    const uint64_t prompt_len = (uint64_t)(hit ? effective->len : req->prompt.len);
+    const ds4_metrics_kv_chunk_load load = {
+        .restored_tokens = hit ? r.head_end : 0,
+        .replayed_tokens = hit ? r.n_tokens - r.head_end : 0,
+        .prefilled_tokens = prompt_len - (hit ? r.head_end : 0),
+        .seconds = secs,
+    };
+    ds4_metrics_kv_chunk_load_done(kvchunk_status_name(st), &load);
+    ds4_metrics_kv_chunk_return(return_result);
     server_log(st == DS4_KVCHUNK_STORE_FAILED ? DS4_LOG_WARNING : DS4_LOG_KVCACHE,
                "ds4-server: kv chunk load slot=%d status=%s n_tokens=%u head_end=%u "
-               "text_len=%llu dropped=%zu %.1f ms%s%s",
+               "text_len=%llu dropped=%zu conv=%s sys=%s last=%u %.1f ms%s%s",
                slot->id, kvchunk_status_name(st), r.n_tokens, r.head_end,
-               (unsigned long long)r.text_len, r.files_dropped, (now_sec() - t0) * 1000.0,
+               (unsigned long long)r.text_len, r.files_dropped,
+               kvchunk_id_str(ids->conv), kvchunk_id_str(ids->sys), last_end, secs * 1000.0,
                st == DS4_KVCHUNK_STORE_FAILED ? ": " : "",
                st == DS4_KVCHUNK_STORE_FAILED ? err : "");
     ds4_kvchunk_store_load_result_free(&r);
@@ -12768,6 +12944,8 @@ typedef struct {
     int kvchunk_step;
     int kvchunk_last_cut;
     kvchunk_text_anchor kvchunk_anchor;
+    int metrics_counted; /* evaluated tokens already added to the metrics counter */
+    int counted_pos;     /* absolute prefill position already accounted in the counter */
 } server_prefill_progress;
 
 static void request_ctx_span(char *buf, size_t len, int cached, int prompt) {
@@ -12822,6 +13000,7 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
                chunk_tps,
                avg_tps,
                elapsed);
+    ds4_metrics_decode_progress(interval_tokens, thinking, chunk_tps, avg_tps);
     *last_t = now;
     *last_completion = completion;
 }
@@ -13359,7 +13538,27 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
             }
         }
     }
-    if (is_display) return;
+    if (is_display) {
+        /* The chunk callback only fires at session sync checkpoints, which can
+         * cover thousands of tokens at once; rate() over the token counter then
+         * overshoots (a single 20k step reads as ~370 t/s on a 1m window).
+         * The display callback fires per inner prefill chunk, so account the
+         * counter here too.  Both callbacks report absolute positions on the
+         * same grid, so the chunk path below adds only what this has not. */
+        if (current > p->counted_pos) {
+            int add = current - p->counted_pos;
+            const int evaluated_total = p->prompt_tokens - p->cached_tokens;
+            if (add > evaluated_total - p->metrics_counted)
+                add = evaluated_total - p->metrics_counted;
+            if (add < 0) add = 0;
+            if (add > 0) {
+                p->metrics_counted += add;
+                p->counted_pos = current;
+                ds4_metrics_prefill_tokens(add);
+            }
+        }
+        return;
+    }
     if (p->kvchunk_step > 0 && p->srv && p->slot &&
         current - p->kvchunk_last_cut >= p->kvchunk_step) {
         size_t key = kvchunk_anchor_key_len(p->srv, &p->kvchunk_anchor, current);
@@ -13393,6 +13592,21 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
     p->last_current = current;
     p->last_t = now;
     p->seen = true;
+    /* Both callbacks report absolute positions: add only tokens the display
+     * path has not counted yet so nothing is double counted. */
+    int metrics_add = current > p->counted_pos ? current - p->counted_pos : 0;
+    {
+        /* Never let display-window resets count cached tokens as evaluated:
+         * cap the per-request total at prompt_tokens - cached_tokens. */
+        const int evaluated_total = p->prompt_tokens - p->cached_tokens;
+        if (evaluated_total <= 0) metrics_add = 0;
+        else if (p->metrics_counted + metrics_add > evaluated_total)
+            metrics_add = evaluated_total - p->metrics_counted;
+        if (metrics_add < 0) metrics_add = 0;
+    }
+    p->metrics_counted += metrics_add;
+    if (current > p->counted_pos) p->counted_pos = current;
+    ds4_metrics_prefill_progress(metrics_add, chunk_tps, avg_tps);
     char flags[64];
     log_flags(flags, sizeof(flags), p->responses_protocol,
               p->has_tools, false, false, false);
@@ -14106,6 +14320,9 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         ds4_session_vision_prefix_matches(slot->session,
                                          j->req.images, j->req.image_count);
     pthread_mutex_unlock(&s->inference_mu);
+    /* The slot keeps the ids of the session it holds until the request binds
+     * to it, after the evict save below. */
+    const kvchunk_ids req_ids = kvchunk_request_ids(s, &j->req);
     trace_cache_diag cache_diag = {0};
     trace_cache_capture(&cache_diag, ds4_session_tokens(slot->session),
                         &j->req.prompt, old_pos, common);
@@ -14285,11 +14502,13 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     uint8_t disk_cache_ext_flags = 0;
     if (cached == 0 && old_pos > 0) {
         server_log(DS4_LOG_WARNING,
-                   "ds4-server: live kv cache miss%s live=%d prompt=%d common=%d vision=%s reason=%s",
+                   "ds4-server: live kv cache miss%s live=%d prompt=%d common=%d vision=%s reason=%s conv=%s sys=%s",
                    responses_protocol ? " RESPPROTO" : "",
                    old_pos, j->req.prompt.len, common,
                    live_vision_match ? "match" : "mismatch",
-                   trace_cache_miss_reason(&cache_diag));
+                   trace_cache_miss_reason(&cache_diag),
+                   kvchunk_id_str(req_ids.conv), kvchunk_id_str(req_ids.sys));
+        ds4_metrics_kv_miss(trace_cache_miss_reason(&cache_diag));
     }
     if (multimodal && cached > 0) {
         server_log(DS4_LOG_KVCACHE,
@@ -14310,7 +14529,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         /* The chunk store replaces the old store's evict and load. */
         if (old_pos >= s->kvchunk_opt.min_tokens)
             kvchunk_save_current(s, slot, DS4_KVCHUNK_TRIGGER_EVICT);
-        kvchunk_hit = kvchunk_try_load(s, slot, &j->req, &effective_prompt,
+        kvchunk_hit = kvchunk_try_load(s, slot, &j->req, &req_ids, &effective_prompt,
                                        &cached, &kvchunk_anchor);
         if (kvchunk_hit) {
             disk_cached = cached;
@@ -14327,6 +14546,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             prompt_for_sync = &effective_prompt;
         }
     }
+    /* The evict save is done: later saves are of this request's conversation. */
+    slot->conv_ids = req_ids;
     const bool responses_reasoning_state_preserved =
         cached > 0 &&
         ((!strcmp(cache_source, "responses-visible") ||
@@ -14551,6 +14772,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     ds4_session_set_progress(slot->session, NULL, NULL);
     ds4_session_set_display_progress(slot->session, NULL, NULL);
     if (!multimodal) kv_cache_maybe_store_continued(s, slot);
+    /* Chunk callbacks already accumulated progress.metrics_counted evaluated
+     * tokens; add only what they have not seen (small prompts may produce no
+     * chunk callbacks at all). */
+    ds4_metrics_prompt_done((prompt_tokens - cached) - progress.metrics_counted,
+                            cached, cache_source, now_sec() - t0);
     server_log(DS4_LOG_PREFILL,
                "ds4-server: %s ctx=%s%s%s prompt done %.3fs",
                j->req.kind == REQ_CHAT ? "chat" : "completion",
@@ -15292,6 +15518,7 @@ decode_again:
                  saw_tool_start, saw_tool_end,
                  parsed_content ? parsed_content : (text.ptr ? text.ptr : ""),
                  parsed_reasoning, &parsed_calls, now_sec() - t0);
+    ds4_metrics_request_finish(final_finish, now_sec() - t0);
 
     if (j->req.api == API_RESPONSES) {
         if (strcmp(final_finish, "error") && strcmp(final_finish, "length")) {
@@ -15910,6 +16137,28 @@ static bool send_model(server *s, int fd, const char *id) {
     return ok;
 }
 
+static bool send_metrics(server *s, int fd) {
+    /* Per-slot context reads are done without the inference lock: a torn
+     * read costs at most one stale gauge sample. */
+    int *slot_ctx = NULL;
+    if (s->slot_count > 0) {
+        slot_ctx = malloc((size_t)s->slot_count * sizeof(int));
+        if (slot_ctx) {
+            for (int i = 0; i < s->slot_count; i++) {
+                server_slot *slot = &s->slots[i];
+                slot_ctx[i] = slot->session ? ds4_session_pos(slot->session) : 0;
+            }
+        }
+    }
+    char *text = ds4_metrics_render(s->ctx_size, s->slot_count, slot_ctx);
+    free(slot_ctx);
+    if (!text) return http_error(fd, s->enable_cors, 500, "out of memory");
+    bool ok = http_response(fd, s->enable_cors, 200,
+                            "text/plain; version=0.0.4", text);
+    free(text);
+    return ok;
+}
+
 static bool send_models(server *s, int fd) {
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
@@ -16063,6 +16312,11 @@ static void *client_main(void *arg) {
         goto done;
     }
 
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/metrics")) {
+        send_metrics(s, fd);
+        http_request_free(&hr);
+        goto done;
+    }
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models")) {
         send_models(s, fd);
         http_request_free(&hr);
@@ -16124,7 +16378,9 @@ static void *client_main(void *arg) {
     pthread_mutex_init(&j.mu, NULL);
     pthread_cond_init(&j.cv, NULL);
 
+    ds4_metrics_job_begin();
     if (!enqueue(s, &j)) {
+        ds4_metrics_job_end();
         http_error(fd, s->enable_cors, 503, "server shutting down");
         pthread_cond_destroy(&j.cv);
         pthread_mutex_destroy(&j.mu);
@@ -16132,6 +16388,7 @@ static void *client_main(void *arg) {
         goto done;
     }
     wait_for_job_or_disconnect(s, &j);
+    ds4_metrics_job_end();
 
     pthread_cond_destroy(&j.cv);
     pthread_mutex_destroy(&j.mu);
@@ -16771,6 +17028,13 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (!kvchunk_salt_make(s.kvchunk_salt)) {
+        server_log(DS4_LOG_DEFAULT,
+                   "ds4-server: cannot read /dev/urandom for the conversation id salt");
+        server_close_resources(&s);
+        return 1;
+    }
+
     const char *kv_store_note = NULL;
     const kv_store_mode kv_mode =
         kv_store_choose(cfg.kv_disk_dir != NULL, cfg.kv_chunk_store,
@@ -16787,6 +17051,7 @@ int main(int argc, char **argv) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
     }
+    ds4_kvstore_set_metrics_fn(ds4_metrics_kv_stored);
     if (s.disable_exact_dsml_tool_replay) {
         server_log(DS4_LOG_DEFAULT,
                    "ds4-server: exact DSML tool replay disabled; tool history uses canonical JSON rendering");
@@ -17086,6 +17351,114 @@ static void test_kvchunk_system_end_pos(void) {
     TEST_ASSERT(kvchunk_system_end_pos(&p4, &user, &assistant, 1, &why) == -1);
     const ds4_tokens empty = {0};
     TEST_ASSERT(kvchunk_system_end_pos(&p1, &empty, &assistant, 1, &why) == -1);
+}
+
+/* The conversation ids: the same prefix and salt give the same id, another
+ * salt or prefix another id, and a boundary that does not exist gives none.
+ * Tokens as in test_kvchunk_system_end_pos. */
+static void test_kvchunk_ids(void) {
+    int u[] = {1, 10}, as[] = {1, 11};
+    const ds4_tokens user = {.v = u, .len = 2, .cap = 2};
+    const ds4_tokens assistant = {.v = as, .len = 2, .cap = 2};
+    uint8_t salt_a[KVCHUNK_SALT_LEN], salt_b[KVCHUNK_SALT_LEN];
+    memset(salt_a, 0xa5, sizeof(salt_a));
+    memset(salt_b, 0x5a, sizeof(salt_b));
+
+    /* system [0,5), user message [5,9), generation prompt at 9 */
+    int first[] = {1, 9, 5, 5, 2, 1, 10, 7, 2, 1, 11};
+    const ds4_tokens p1 = {.v = first, .len = 11, .cap = 11};
+    const kvchunk_ids a = kvchunk_prompt_ids(salt_a, &p1, &user, &assistant);
+    const kvchunk_ids a2 = kvchunk_prompt_ids(salt_a, &p1, &user, &assistant);
+    const kvchunk_ids b = kvchunk_prompt_ids(salt_b, &p1, &user, &assistant);
+    TEST_ASSERT(strlen(a.conv) == KVCHUNK_ID_LEN && strlen(a.sys) == KVCHUNK_ID_LEN);
+    TEST_ASSERT(strspn(a.conv, "0123456789abcdef") == KVCHUNK_ID_LEN);
+    TEST_ASSERT(!strcmp(a.conv, a2.conv) && !strcmp(a.sys, a2.sys));
+    TEST_ASSERT(strcmp(a.conv, b.conv) != 0 && strcmp(a.sys, b.sys) != 0);
+    TEST_ASSERT(strcmp(a.conv, a.sys) != 0);
+
+    /* later turns keep both ids: tool results, an assistant turn, a new user turn */
+    int later[] = {1, 9, 5, 5, 2, 1, 10, 7, 2, 1, 11, 6, 2, 1, 10, 8, 2, 1, 11};
+    const ds4_tokens p2 = {.v = later, .len = 19, .cap = 19};
+    const kvchunk_ids c = kvchunk_prompt_ids(salt_a, &p2, &user, &assistant);
+    TEST_ASSERT(!strcmp(a.conv, c.conv) && !strcmp(a.sys, c.sys));
+
+    /* another first user message: another conversation, the same system part */
+    int other[] = {1, 9, 5, 5, 2, 1, 10, 8, 2, 1, 11};
+    const ds4_tokens p3 = {.v = other, .len = 11, .cap = 11};
+    const kvchunk_ids d = kvchunk_prompt_ids(salt_a, &p3, &user, &assistant);
+    TEST_ASSERT(strcmp(a.conv, d.conv) != 0 && !strcmp(a.sys, d.sys));
+}
+
+static void test_kvchunk_ids_missing_boundary(void) {
+    int u[] = {1, 10}, as[] = {1, 11};
+    const ds4_tokens user = {.v = u, .len = 2, .cap = 2};
+    const ds4_tokens assistant = {.v = as, .len = 2, .cap = 2};
+    uint8_t salt[KVCHUNK_SALT_LEN] = {0};
+
+    /* no generation prompt: no conversation end; the system end still exists */
+    int open_ended[] = {1, 9, 5, 2, 1, 10, 7, 2};
+    const ds4_tokens p1 = {.v = open_ended, .len = 8, .cap = 8};
+    kvchunk_ids ids = kvchunk_prompt_ids(salt, &p1, &user, &assistant);
+    TEST_ASSERT(ids.conv[0] == '\0' && ids.sys[0] != '\0');
+
+    /* no system part: the user turn starts the prompt */
+    int no_sys[] = {1, 10, 7, 2, 1, 11};
+    const ds4_tokens p2 = {.v = no_sys, .len = 6, .cap = 6};
+    ids = kvchunk_prompt_ids(salt, &p2, &user, &assistant);
+    TEST_ASSERT(ids.conv[0] != '\0' && ids.sys[0] == '\0');
+
+    /* an assistant turn before any user turn */
+    int asst_first[] = {1, 11, 5, 2, 1, 10, 7, 2};
+    const ds4_tokens p3 = {.v = asst_first, .len = 8, .cap = 8};
+    ids = kvchunk_prompt_ids(salt, &p3, &user, &assistant);
+    TEST_ASSERT(ids.conv[0] == '\0' && ids.sys[0] == '\0');
+
+    TEST_ASSERT(!strcmp(kvchunk_id_str(ids.conv), "-"));
+    TEST_ASSERT(!strcmp(kvchunk_id_str("0123456789ab"), "0123456789ab"));
+}
+
+/* The return table: lookup, replace, and the least recently used goes first. */
+static void test_kvchunk_returns(void) {
+    kvchunk_returns *t = calloc(1, sizeof(*t));
+    TEST_ASSERT(t != NULL);
+    if (!t) return;
+    uint32_t last = 77;
+    TEST_ASSERT(!kvchunk_returns_get(t, "aaaaaaaaaaaa", &last) && last == 77);
+    kvchunk_returns_put(t, "aaaaaaaaaaaa", 100);
+    TEST_ASSERT(kvchunk_returns_get(t, "aaaaaaaaaaaa", &last) && last == 100);
+    kvchunk_returns_put(t, "aaaaaaaaaaaa", 250); /* the last save wins, even if smaller */
+    kvchunk_returns_put(t, "aaaaaaaaaaaa", 200);
+    TEST_ASSERT(kvchunk_returns_get(t, "aaaaaaaaaaaa", &last) && last == 200);
+
+    /* no id: nothing is stored or found */
+    kvchunk_returns_put(t, "", 5);
+    TEST_ASSERT(!kvchunk_returns_get(t, "", &last));
+
+    /* fill the table, touch the oldest, add one more: the next oldest goes */
+    char id[KVCHUNK_ID_LEN + 1];
+    for (int i = 1; i < KVCHUNK_RETURNS_MAX; i++) {
+        snprintf(id, sizeof(id), "c%011d", i);
+        kvchunk_returns_put(t, id, (uint32_t)i);
+    }
+    TEST_ASSERT(kvchunk_returns_get(t, "aaaaaaaaaaaa", &last)); /* the oldest, now touched */
+    kvchunk_returns_put(t, "bbbbbbbbbbbb", 9);
+    TEST_ASSERT(kvchunk_returns_get(t, "bbbbbbbbbbbb", &last) && last == 9);
+    TEST_ASSERT(kvchunk_returns_get(t, "aaaaaaaaaaaa", &last) && last == 200);
+    snprintf(id, sizeof(id), "c%011d", 1);
+    TEST_ASSERT(!kvchunk_returns_get(t, id, &last));
+    snprintf(id, sizeof(id), "c%011d", 2);
+    TEST_ASSERT(kvchunk_returns_get(t, id, &last) && last == 2);
+    free(t);
+}
+
+static void test_kvchunk_return_result(void) {
+    TEST_ASSERT(!strcmp(kvchunk_return_result(false, 0, 0), "new"));
+    TEST_ASSERT(!strcmp(kvchunk_return_result(false, 500, 900), "new"));
+    TEST_ASSERT(!strcmp(kvchunk_return_result(true, 500, 500), "end"));
+    TEST_ASSERT(!strcmp(kvchunk_return_result(true, 500, 900), "end"));
+    TEST_ASSERT(!strcmp(kvchunk_return_result(true, 500, 499), "shallow"));
+    TEST_ASSERT(!strcmp(kvchunk_return_result(true, 500, 1), "shallow"));
+    TEST_ASSERT(!strcmp(kvchunk_return_result(true, 500, 0), "miss"));
 }
 
 /* A prefill's anchor: the request's own tokens render from 0, a live text
@@ -24273,6 +24646,10 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_store_choose();
     test_kvchunk_cut_key_len();
     test_kvchunk_system_end_pos();
+    test_kvchunk_ids();
+    test_kvchunk_ids_missing_boundary();
+    test_kvchunk_returns();
+    test_kvchunk_return_result();
     test_kvchunk_live_anchor();
     test_kvchunk_cut_key_len_exhaustive();
     test_kvchunk_system_end_pos_exhaustive();
