@@ -9,6 +9,8 @@ set -euo pipefail
 readonly REPO="kilogram/ds4"
 readonly REMOTE="origin"
 readonly DEFAULT_BASE="$REMOTE/kyuz0/main-gfx1151"
+# The local branch that kilogram/merge writes. The script deletes it at exit.
+readonly CANDIDATE="release-candidate"
 
 usage() {
     cat <<'USAGE'
@@ -16,13 +18,14 @@ usage: kilogram/release [--dry-run] [--base REF]
 
 Reads only branches pushed to the fork (origin = kilogram/ds4).
 
-  1. Start at the base (default: origin/kyuz0/main-gfx1151).
-  2. Merge each leaf kilogram/* branch, in name order. A leaf is a branch
-     that is not an ancestor of another kilogram/* branch.
+  1. Run kilogram/merge: merge its fixed branch list onto the base
+     (default: origin/kyuz0/main-gfx1151).
+  2. Stop if a leaf kilogram/* branch is not in that merge. A leaf is a
+     branch that is not an ancestor of another kilogram/* branch.
   3. Full ROCm build and `make test-rocm` in buildkit.
   4. Tag the merge kilogram-vYYYYMMDDHHMM (UTC) and push the tag.
 
-If step 2 or 3 fails, the script pushes the last good merge as the branch
+If step 1 or 3 fails, the script pushes the last good merge as the branch
 `integrate` and files an issue on kilogram/ds4. It refuses to start while
 `integrate` exists on the fork: resolve the issue and delete the branch.
 
@@ -33,6 +36,9 @@ Environment:
   BUILDKIT_HOST          Required. The buildkitd that builds for x86-64.
   DS4_IMAGE              Optional. Push the runtime image as $DS4_IMAGE:<tag>.
   DS4_REGISTRY_INSECURE  Optional. Set to 1 if that registry is plain HTTP.
+  DS4_RELEASE_FILE       Optional. After the tag is pushed, overwrite this
+                         file with the tag: the deployment reads it. Needs
+                         DS4_IMAGE, so the file never names a missing image.
 USAGE
 }
 
@@ -54,6 +60,10 @@ for tool in git gh buildctl; do
     command -v "$tool" >/dev/null || die "$tool is not on PATH"
 done
 [ -n "${BUILDKIT_HOST:-}" ] || die "BUILDKIT_HOST is not set"
+if [ -n "${DS4_RELEASE_FILE:-}" ]; then
+    [ -n "${DS4_IMAGE:-}" ] || die "DS4_RELEASE_FILE needs DS4_IMAGE: the file would name an image that was not pushed"
+    [ -d "$(dirname "$DS4_RELEASE_FILE")" ] || die "the directory of DS4_RELEASE_FILE ($DS4_RELEASE_FILE) does not exist"
+fi
 # An unreachable builder is not a failed release: stop before the merge,
 # so the failure path does not file an issue about it.
 buildctl debug workers >/dev/null 2>&1 || die "buildkitd at $BUILDKIT_HOST does not answer"
@@ -95,27 +105,33 @@ work="$(mktemp -d -t ds4-release.XXXXXX)"
 tree="$work/tree"
 log="$work/build.log"
 keep_work=0
+sha=""
 cleanup() {
     g worktree remove --force "$tree" 2>/dev/null || true
+    g branch --quiet --delete --force "$CANDIDATE" 2>/dev/null || true
     [ $keep_work -eq 1 ] || rm -rf "$work"
 }
 trap cleanup EXIT
-g worktree add --quiet --detach "$tree" "$base_sha"
 t() { git -C "$tree" "$@"; }
 
+# The base, then each branch that kilogram/merge merged, from its merge
+# commits: "Merge <ref> into <target>", second parent = the branch tip.
 describe() {
     echo "Base: \`$base\` at \`${base_sha:0:7}\`"
+    [ -n "$sha" ] || return 0
     echo
-    echo "Leaves, in merge order:"
-    for l in "${leaves[@]}"; do
-        echo "- \`${l#"$REMOTE"/}\` at \`$(g rev-parse --short=7 "$l")\`"
+    echo "Branches, in merge order:"
+    local c
+    for c in $(g rev-list --first-parent --reverse "$base_sha..$sha"); do
+        g log -1 --format='%s %P' "$c" \
+            | sed -E 's/^Merge (.*) into [^ ]+ [0-9a-f]+ ([0-9a-f]{7}).*/- `\1` at `\2`/'
     done
 }
 
-# fail STAGE SUMMARY [DETAIL-FILE]: publish the failure and stop.
+# fail STAGE SUMMARY HEAD [DETAIL-FILE]: publish the failure and stop.
+# HEAD is the last good merge, which becomes the branch `integrate`.
 fail() {
-    local stage="$1" summary="$2" detail="${3:-}" head body
-    head="$(t rev-parse HEAD)"
+    local stage="$1" summary="$2" head="$3" detail="${4:-}" body
     body="$work/issue.md"
     {
         echo "\`kilogram/release\` failed at the **$stage** step: $summary"
@@ -148,20 +164,30 @@ fail() {
     exit 1
 }
 
-# Step 2: one merge per leaf. A conflict names the branch that caused it.
-for leaf in "${leaves[@]}"; do
-    name="${leaf#"$REMOTE"/}"
-    if ! t merge --quiet --no-ff --no-edit -m "Merge $name into integrate" "$leaf" \
-            >"$work/merge.out" 2>&1; then
-        {
-            echo "Conflicted files:"
-            t diff --name-only --diff-filter=U
-        } > "$work/detail"
-        t merge --abort 2>/dev/null || true
-        fail "merge" "\`$name\` does not merge with the base and the leaves before it." "$work/detail"
-    fi
+# Step 1: kilogram/merge. It exits 1 on a conflict and prints the last good
+# merge and the commands that reproduce the conflict. Other exits are not a
+# failed release: stop without a push or an issue.
+rc=0
+"$root/kilogram/merge" --target "$CANDIDATE" --base "$base" >/dev/null 2>"$work/merge.err" || rc=$?
+if [ $rc -eq 1 ]; then
+    last_good="$(sed -n 's/^Last good merge: //p' "$work/merge.err")"
+    fail "merge" "a branch does not merge with the base and the branches before it." \
+        "${last_good:-$base_sha}" "$work/merge.err"
+elif [ $rc -ne 0 ]; then
+    cat "$work/merge.err" >&2
+    die "kilogram/merge failed (exit $rc)"
+fi
+sha="$(g rev-parse "refs/heads/$CANDIDATE")"
+
+# Step 2: every leaf must be in the merge. A leaf that is not is missing
+# from the list in kilogram/merge: a setup error, not a failed release.
+missing=()
+for l in "${leaves[@]}"; do
+    g merge-base --is-ancestor "$l" "$sha" || missing+=("${l#"$REMOTE"/}")
 done
-sha="$(t rev-parse HEAD)"
+[ ${#missing[@]} -eq 0 ] \
+    || die "not in the list in kilogram/merge: ${missing[*]}. Add them to BRANCHES there."
+g worktree add --quiet --detach "$tree" "$sha"
 
 # Step 3: full build and tests. The builder stage runs `make test-rocm`.
 buildkit() {
@@ -172,7 +198,7 @@ buildkit() {
 if ! buildkit --opt target=builder; then
     grep -E "error:|Error [0-9]+|undefined symbol|FAIL|failed" "$log" \
         | sed -E 's/^#[0-9]+ [0-9.]+ //' | sort -u | head -40 > "$work/detail" || true
-    fail "build and test" "the merge at \`${sha:0:7}\` does not build or does not pass \`make test-rocm\`." "$work/detail"
+    fail "build and test" "the merge at \`${sha:0:7}\` does not build or does not pass \`make test-rocm\`." "$sha" "$work/detail"
 fi
 
 tag="kilogram-v$(date -u +%Y%m%d%H%M)"
@@ -188,7 +214,7 @@ if [ -n "${DS4_IMAGE:-}" ]; then
     [ "${DS4_REGISTRY_INSECURE:-0}" = 1 ] && out="$out,registry.insecure=true"
     # No log excerpt in the issue: this log names the registry host.
     buildkit --opt target=runtime --output "$out" \
-        || fail "image" "the runtime image for \`${sha:0:7}\` did not build or push. See the local log."
+        || fail "image" "the runtime image for \`${sha:0:7}\` did not build or push. See the local log." "$sha"
 fi
 
 t tag --annotate "$tag" --message "$tag
@@ -197,4 +223,11 @@ $(describe)" "$sha"
 g push --quiet "$REMOTE" "refs/tags/$tag"
 echo "kilogram/release: ok: $tag at ${sha:0:7}"
 [ -n "${DS4_IMAGE:-}" ] && echo "kilogram/release: image $DS4_IMAGE:$tag"
+# Last, after the tag and the image exist. Rename, so a reader never sees
+# a half-written file.
+if [ -n "${DS4_RELEASE_FILE:-}" ]; then
+    printf '%s\n' "$tag" > "$DS4_RELEASE_FILE.tmp"
+    mv "$DS4_RELEASE_FILE.tmp" "$DS4_RELEASE_FILE"
+    echo "kilogram/release: wrote $tag to $DS4_RELEASE_FILE"
+fi
 exit 0

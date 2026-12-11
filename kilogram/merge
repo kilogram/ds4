@@ -7,7 +7,7 @@
 set -euo pipefail
 
 readonly REMOTE="origin"
-readonly BASE="kyuz0/main-gfx1151"
+readonly DEFAULT_BASE="$REMOTE/kyuz0/main-gfx1151"
 # Merge order. Edit this list when a branch joins or leaves the release.
 readonly BRANCHES=(
     kilogram/patches
@@ -20,10 +20,10 @@ readonly TRAILER="Made-by: kilogram/merge"
 
 usage() {
     cat <<'USAGE'
-usage: kilogram/merge [--target BRANCH] [--local BRANCH]...
+usage: kilogram/merge [--target BRANCH] [--local BRANCH]... [--base REF]
 
-Fetches origin and merges the fixed branch list onto
-origin/kyuz0/main-gfx1151, one merge commit per branch, in list order.
+Fetches origin and merges the fixed branch list onto the base, one merge
+commit per branch, in list order.
 Sets the local branch named by --target (default: merged) to the result.
 Pushes nothing. Give each parallel session its own --target.
 
@@ -31,6 +31,7 @@ Pushes nothing. Give each parallel session its own --target.
   --local BRANCH   Merge your local BRANCH in place of origin/BRANCH. If
                    BRANCH is not in the list, merge it last. Repeatable.
                    Use it to see whether unpushed work merges.
+  --base REF       Start from REF (default: origin/kyuz0/main-gfx1151).
 
 The script deletes the target at the start, so it exists only after a run
 that succeeded. It refuses a target that it did not make. On a conflict
@@ -42,12 +43,14 @@ USAGE
 die() { echo "kilogram/merge: $*" >&2; exit 2; }
 
 target="merged"
+base="$DEFAULT_BASE"
 locals=()
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --target) [ $# -ge 2 ] || die "--target needs a branch name"; target="$2"; shift ;;
         --local) [ $# -ge 2 ] || die "--local needs a branch name"; locals+=("$2"); shift ;;
+        --base) [ $# -ge 2 ] || die "--base needs a ref"; base="$2"; shift ;;
         *) usage >&2; die "unknown argument '$1'" ;;
     esac
     shift
@@ -81,8 +84,8 @@ for l in "${locals[@]}"; do
     [[ " ${refs[*]} " == *" $l "* ]] || refs+=("$l")
 done
 
-cur="$(tip "$REMOTE/$BASE")"
-done_list="$REMOTE/$BASE"
+cur="$(tip "$base")"
+done_list="$base"
 for b in "${refs[@]}"; do
     sha="$(tip "$b")"
     rc=0

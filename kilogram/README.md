@@ -59,23 +59,30 @@ kernel. Those need a run on the hardware with a model.
 `kilogram/release` makes a release candidate from the pushed branches.
 
 ```
-origin/kilogram/* ─► leaves ─► merge each ─► full build ─► make test-rocm ─► tag
-                                   │              │               │
-                                   └──── failure ─┴───────────────┘
-                                             │
-                          push `integrate` + issue on kilogram/ds4
+kilogram/merge ─► all leaves in? ─► full build ─► make test-rocm ─► tag
+      │                                  │               │
+      └──── failure ─────────────────────┴───────────────┘
+                          │
+       push `integrate` + issue on kilogram/ds4
 ```
 
 1. The script reads only branches on the fork, never local branches.
-2. A leaf is a `kilogram/*` branch that no other `kilogram/*` branch
-   contains. The script merges the leaves onto the base in name order.
-3. The build is the full build. It does not use the object cache.
-4. The tag is `kilogram-vYYYYMMDDHHMM` in UTC. It exists only after the
+2. The script merges with `kilogram/merge` ("Merge only"), in the order of
+   that script's list.
+3. A leaf is a `kilogram/*` branch that no other `kilogram/*` branch
+   contains. The script stops if a leaf is not in the merge. Add the
+   branch to the list in `kilogram/merge`. This is a setup error: the
+   script pushes nothing and files no issue.
+4. The build is the full build. It does not use the object cache.
+5. The tag is `kilogram-vYYYYMMDDHHMM` in UTC. It exists only after the
    build and the tests pass.
-5. `integrate` exists as a branch only after a failure. It holds the last
+6. `integrate` exists as a branch only after a failure. It holds the last
    good merge. The script does not start while it exists.
-6. With `DS4_IMAGE` set, the script also pushes the runtime image as
+7. With `DS4_IMAGE` set, the script also pushes the runtime image as
    `$DS4_IMAGE:<tag>`, before it pushes the tag.
+8. With `DS4_RELEASE_FILE` set, the script overwrites that file with the
+   tag, as its last step. The deployment reads the tag from that file.
+   It needs `DS4_IMAGE`.
 
 A release candidate is not tested on a GPU. The smoke test with a model is
 part of the rollout, outside this repository.
@@ -96,13 +103,14 @@ kilogram/merge --target merged-kvcache --local kilogram/kvcache
 ```
 
 1. The script merges a fixed branch list, at the top of the script, onto
-   the base. It makes one merge commit per branch, in list order. Keep
-   the list equal to the leaves that `kilogram/release` merges.
+   the base. It makes one merge commit per branch, in list order.
+   `kilogram/release` uses it, and stops if a leaf is not in the list.
 2. It reads `origin/<branch>` for each branch in the list. `--local
    BRANCH` merges your local BRANCH in its place. A local BRANCH that is
    not in the list is merged last.
 3. `--target BRANCH` names the local branch that gets the result. The
    default is `merged`. Give each parallel session its own target.
+   `--base REF` starts from REF instead of `origin/kyuz0/main-gfx1151`.
 4. The target exists only after a run that succeeded. The script deletes
    it at the start of each run. It refuses a target that it did not make.
 5. On a conflict the script exits 1. It prints the branch, the files, the
