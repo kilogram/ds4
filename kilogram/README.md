@@ -84,6 +84,32 @@ part of the rollout, outside this repository.
 nothing. `--base REF` with `--dry-run` shows whether the branches survive
 a new base.
 
+## Merge only
+
+`kilogram/merge` makes only the merge. It does not check out, build or
+push. Use it to see whether a branch merges with the others before you
+push it.
+
+```
+kilogram/merge                                    # result in `merged`
+kilogram/merge --target merged-kvcache --local kilogram/kvcache
+```
+
+1. The script merges a fixed branch list, at the top of the script, onto
+   the base. It makes one merge commit per branch, in list order. Keep
+   the list equal to the leaves that `kilogram/release` merges.
+2. It reads `origin/<branch>` for each branch in the list. `--local
+   BRANCH` merges your local BRANCH in its place. A local BRANCH that is
+   not in the list is merged last.
+3. `--target BRANCH` names the local branch that gets the result. The
+   default is `merged`. Give each parallel session its own target.
+4. The target exists only after a run that succeeded. The script deletes
+   it at the start of each run. It refuses a target that it did not make.
+5. On a conflict the script exits 1. It prints the branch, the files, the
+   last good merge and the commands that reproduce the conflict. With
+   `git rerere` on (kg's git config has it), a conflict seen before comes
+   back with the old resolution staged. Review it. Other errors exit 2.
+
 ## Moving the base
 
 1. Try it: `kilogram/release --dry-run --base kyuz0/main-gfx1151` after a
