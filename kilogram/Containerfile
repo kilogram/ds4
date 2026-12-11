@@ -1,0 +1,127 @@
+# ds4 for AMD Strix Halo (gfx1151) on ROCm 10.0. Fork-only file: see
+# kilogram/README.md. The build context is the repository root.
+#
+# Stages:
+#   toolchain  ROCm compiler and libraries.
+#   check      Incremental build and `make test-rocm`, for development.
+#   builder    Full build and `make test-rocm`. A release uses this stage.
+#   runtime    The image: ds4 and ds4-server on the ROCm runtime.
+#
+# The tests in `make test-rocm` need no GPU and no model file.
+
+# --- toolchain ---
+# Bases are pinned by digest: the Fedora :44 tags are rebuilt nightly, and
+# a moved base makes buildkit rebuild the ROCm layers (multi-GB, from a
+# slow repo). Bump the digests deliberately.
+FROM registry.fedoraproject.org/fedora:44@sha256:959833699a2fb5da1bc70b4db659ab229252c2ba1ed8e2fa29d4b30a704c0f63 AS toolchain
+
+RUN <<'EOF'
+tee /etc/yum.repos.d/rocm.repo <<REPO
+[amdrocm-stable]
+name=ROCm 10.0.0
+baseurl=https://stable.repo.amd.com/rocm/core/packages/rhel10/x86_64
+enabled=1
+priority=50
+gpgcheck=1
+gpgkey=https://stable.repo.amd.com/rocm/gpg/packages.gpg
+REPO
+EOF
+
+RUN dnf -y --nodocs --setopt=install_weak_deps=False install \
+    make gcc gcc-c++ cmake git-core \
+    amdrocm-core-devel10.0-gfx1151 \
+    && dnf clean all && rm -rf /var/cache/dnf/*
+
+ENV ROCM_PATH=/opt/rocm \
+    HIP_PATH=/opt/rocm \
+    PATH=/opt/rocm/bin:/opt/rocm/core/bin:/opt/rocm/core/lib/llvm/bin:$PATH \
+    LD_LIBRARY_PATH=/opt/rocm/core/lib/rocm_sysdeps/lib:/opt/rocm/core/lib
+
+# One job count for every stage. The build host also serves the model, so
+# memory is short: do not default this to the CPU count.
+ARG JOBS=6
+ENV DS4_JOBS=${JOBS}
+ENV DS4_CFLAGS="-O3 -ffast-math -march=x86-64-v3 -Wall -std=c99 -D_GNU_SOURCE -fno-finite-math-only -fPIC"
+WORKDIR /build/ds4
+
+# --- check: incremental build and tests ---
+FROM toolchain AS check
+RUN dnf -y --nodocs --setopt=install_weak_deps=False install rsync \
+    && dnf clean all && rm -rf /var/cache/dnf/*
+# The ROCm make targets run their sub-make with -B (always rebuild),
+# because upstream shares object names across backends. The cache below
+# holds ROCm objects only, so this wrapper drops -B and make uses
+# timestamps. Risk: a stale object when a Makefile rule misses a header.
+# The builder stage does not use the wrapper.
+RUN printf '%s\n' '#!/bin/sh' \
+      'for a; do shift; [ "$a" = -B ] || set -- "$@" "$a"; done' \
+      'exec make "$@"' > /usr/local/bin/make-incr \
+    && chmod +x /usr/local/bin/make-incr
+# The build tree is a cache mount on the buildkit host, so objects survive
+# between builds. The sync compares content and does not copy mtimes: a
+# file gets a new mtime only when its content changed. One cache is then
+# correct for every worktree and branch. No --delete: it would remove the
+# objects. A file removed from the source stays in the cache.
+# The filter skips what .gitignore names: build products in the source tree
+# come from a different build (for example a CPU build) and must not reach
+# the cache. Change the cache id to drop a cache that holds wrong objects.
+RUN --mount=type=bind,target=/src \
+    --mount=type=cache,target=/build/ds4,id=ds4-strix-halo-2,sharing=locked \
+    rsync -rlpc --filter=':- .gitignore' /src/ /build/ds4/ \
+    && make -j${DS4_JOBS} test-rocm MAKE=/usr/local/bin/make-incr \
+       ROCM_ARCH=gfx1151 CFLAGS="${DS4_CFLAGS}"
+
+# --- builder: full build and tests ---
+FROM toolchain AS builder
+COPY . /build/ds4
+RUN make -j${DS4_JOBS} test-rocm ROCM_ARCH=gfx1151 CFLAGS="${DS4_CFLAGS}" \
+    && cp ds4 ds4-server /usr/local/bin/
+
+# --- runtime ---
+FROM registry.fedoraproject.org/fedora-minimal:44@sha256:694cfd38a85e4c48bae777d37e4ca8d5f0ee0dd36ace04294f23b72bf9bd3475 AS runtime
+RUN <<'EOF'
+tee /etc/yum.repos.d/rocm.repo <<REPO
+[amdrocm-stable]
+name=ROCm 10.0.0
+baseurl=https://stable.repo.amd.com/rocm/core/packages/rhel10/x86_64
+enabled=1
+priority=50
+gpgcheck=1
+gpgkey=https://stable.repo.amd.com/rocm/gpg/packages.gpg
+REPO
+EOF
+
+RUN microdnf -y --nodocs --setopt=install_weak_deps=0 install \
+    bash ca-certificates libatomic libstdc++ libgcc libgomp curl \
+    amdrocm10.0-gfx1151 \
+    && microdnf clean all && rm -rf /var/cache/dnf/* \
+    && ln -s core-10.0 /opt/rocm/core \
+    && ln -s core-10.0/bin /opt/rocm/bin \
+    && ln -s core-10.0/include /opt/rocm/include \
+    && ln -s core-10.0/lib /opt/rocm/lib \
+    && ln -s core-10.0/libexec /opt/rocm/libexec \
+    && ln -s core-10.0/lib/llvm /opt/rocm/llvm \
+    && ln -s core-10.0/share /opt/rocm/share \
+    && ln -s core-10.0/lib/llvm/amdgcn /opt/rocm/amdgcn
+
+ENV ROCM_PATH=/opt/rocm \
+    HIP_PATH=/opt/rocm \
+    PATH=/opt/rocm/bin:/opt/rocm/core/bin:$PATH \
+    LD_LIBRARY_PATH=/opt/rocm/core/lib/rocm_sysdeps/lib:/opt/rocm/core/lib
+
+COPY --from=builder /usr/local/bin/ds4 /usr/local/bin/ds4-server /usr/local/bin/
+
+RUN echo "/usr/local/lib" > /etc/ld.so.conf.d/local.conf \
+    && echo "/opt/rocm/core/lib" > /etc/ld.so.conf.d/rocm.conf \
+    && echo "/opt/rocm/core/lib/rocm_sysdeps/lib" >> /etc/ld.so.conf.d/rocm.conf \
+    && ldconfig
+
+WORKDIR /app
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=300s --retries=3 \
+    CMD curl -sf http://localhost:8080/v1/models > /dev/null || exit 1
+
+EXPOSE 8080
+
+ENTRYPOINT ["ds4-server"]
+CMD ["--rocm", "--host", "0.0.0.0", "--port", "8080"]

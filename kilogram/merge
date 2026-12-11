@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Merge the fork's feature branches onto the base, one merge commit per
+# branch, and point a local branch (default `merged`) at the result. No
+# checkout changes: git merge-tree does the merges. The branch list is fixed
+# below for now. kilogram/release finds the leaves itself, and also builds,
+# tests and tags.
+set -euo pipefail
+
+readonly REMOTE="origin"
+readonly DEFAULT_BASE="$REMOTE/kyuz0/main-gfx1151"
+# Merge order. Edit this list when a branch joins or leaves the release.
+readonly BRANCHES=(
+    kilogram/patches
+    kilogram/kvcache
+    kilogram/metrics
+)
+# Every commit the script makes carries this trailer. The script deletes
+# or overwrites only a target branch whose tip carries it.
+readonly TRAILER="Made-by: kilogram/merge"
+
+usage() {
+    cat <<'USAGE'
+usage: kilogram/merge [--target BRANCH] [--local BRANCH]... [--base REF]
+
+Fetches origin and merges the fixed branch list onto the base, one merge
+commit per branch, in list order.
+Sets the local branch named by --target (default: merged) to the result.
+Pushes nothing. Give each parallel session its own --target.
+
+  --target BRANCH  The local branch that gets the result.
+  --local BRANCH   Merge your local BRANCH in place of origin/BRANCH. If
+                   BRANCH is not in the list, merge it last. Repeatable.
+                   Use it to see whether unpushed work merges.
+  --base REF       Start from REF (default: origin/kyuz0/main-gfx1151).
+
+The script deletes the target at the start, so it exists only after a run
+that succeeded. It refuses a target that it did not make. On a conflict
+the script exits 1, names the branch and the files, and prints the
+commands that reproduce the conflict in a checkout. Other errors exit 2.
+USAGE
+}
+
+die() { echo "kilogram/merge: $*" >&2; exit 2; }
+
+target="merged"
+base="$DEFAULT_BASE"
+locals=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --target) [ $# -ge 2 ] || die "--target needs a branch name"; target="$2"; shift ;;
+        --local) [ $# -ge 2 ] || die "--local needs a branch name"; locals+=("$2"); shift ;;
+        --base) [ $# -ge 2 ] || die "--base needs a ref"; base="$2"; shift ;;
+        *) usage >&2; die "unknown argument '$1'" ;;
+    esac
+    shift
+done
+
+root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+g() { git -C "$root" "$@"; }
+
+g check-ref-format --branch "$target" >/dev/null 2>&1 || die "'$target' is not a valid branch name"
+# Delete the old result first, so a failed run leaves no stale target.
+if g show-ref --verify --quiet "refs/heads/$target"; then
+    made_by="$(g log -1 --format='%(trailers:key=Made-by,valueonly)' "refs/heads/$target")"
+    [ "$made_by" = "kilogram/merge" ] \
+        || die "branch '$target' was not made by kilogram/merge: choose another --target"
+    g branch --quiet --delete --force "$target" \
+        || die "cannot delete the old '$target' branch: is it checked out?"
+fi
+
+g fetch --quiet --prune "$REMOTE" || die "git fetch $REMOTE failed"
+tip() { g rev-parse --verify --quiet "$1^{commit}" || die "$1 does not exist"; }
+
+# The refs to merge, in order: origin/<name> for each list entry, the local
+# branch for an entry named by --local, then the other --local branches.
+is_local() { local l; for l in "${locals[@]}"; do [ "$l" = "$1" ] && return 0; done; return 1; }
+refs=()
+for b in "${BRANCHES[@]}"; do
+    if is_local "$b"; then refs+=("$b"); else refs+=("$REMOTE/$b"); fi
+done
+for l in "${locals[@]}"; do
+    g show-ref --verify --quiet "refs/heads/$l" || die "no local branch '$l'"
+    [[ " ${refs[*]} " == *" $l "* ]] || refs+=("$l")
+done
+
+cur="$(tip "$base")"
+done_list="$base"
+for b in "${refs[@]}"; do
+    sha="$(tip "$b")"
+    rc=0
+    out="$(g merge-tree --write-tree --name-only --no-messages "$cur" "$sha")" || rc=$?
+    if [ $rc -eq 1 ]; then
+        {
+            echo "kilogram/merge: $b conflicts with the merge before it."
+            echo "Conflicted files:"
+            tail -n +2 <<<"$out" | sed 's/^/  /'
+            echo "Last good merge: $cur"
+            echo "  ($done_list)"
+            echo "To reproduce the conflict in a checkout:"
+            echo "  git switch --detach $cur && git merge $b"
+        } >&2
+        exit 1
+    fi
+    [ $rc -eq 0 ] || die "git merge-tree failed on $b (exit $rc)"
+    tree="$(head -n 1 <<<"$out")"
+    cur="$(g commit-tree "$tree" -p "$cur" -p "$sha" -m "Merge $b into $target" -m "$TRAILER")"
+    done_list+=" + $b"
+done
+
+g branch "$target" "$cur"
+echo "kilogram/merge: $target at $(g rev-parse --short=7 "$cur")"

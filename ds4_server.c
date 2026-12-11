@@ -1185,7 +1185,21 @@ static bool parse_output_config_effort(const char **p, ds4_think_mode *effort) {
     return true;
 }
 
+/* --model-id: an operator-chosen id that replaces the engine's default id in
+ * /v1/models and in responses. The <id>-chat and <id>-reasoner variants keep
+ * the built-in thinking semantics. NULL keeps the built-in ids. */
+static const char *server_model_id_override;
+
+static bool model_is_override_variant(const char *model, const char *suffix) {
+    if (!model || !server_model_id_override) return false;
+    size_t n = strlen(server_model_id_override);
+    return !strncmp(model, server_model_id_override, n) && !strcmp(model + n, suffix);
+}
+
 static bool model_alias_disables_thinking(const char *model) {
+    if (model_is_override_variant(model, "-chat") ||
+        model_is_override_variant(model, "-no-think") ||
+        model_is_override_variant(model, "-nothink")) return true;
     return model &&
            (!strcmp(model, "deepseek-chat") ||
             !strcmp(model, "qwen3.8-flash-next-chat") ||
@@ -1203,6 +1217,7 @@ static bool model_alias_disables_thinking(const char *model) {
 }
 
 static bool model_alias_enables_thinking(const char *model) {
+    if (model_is_override_variant(model, "-reasoner")) return true;
     return model &&
            (!strcmp(model, "deepseek-reasoner") ||
             !strcmp(model, "qwen3.8-flash-next-reasoner") ||
@@ -1221,6 +1236,7 @@ static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
 }
 
 static const char *server_model_id_from_engine(ds4_engine *engine) {
+    if (server_model_id_override) return server_model_id_override;
     if (ds4_engine_is_deepseek41(engine)) return "deepseek-v4.1-flash";
     if (ds4_engine_is_qwen4(engine)) return "qwen3.8-flash-next";
     if (ds4_engine_is_glm53(engine)) return "glm-5.3-flash";
@@ -1230,6 +1246,8 @@ static const char *server_model_id_from_engine(ds4_engine *engine) {
 }
 
 static bool server_model_alias_known(const char *id) {
+    if (model_is_override_variant(id, "") || model_is_override_variant(id, "-chat") ||
+        model_is_override_variant(id, "-reasoner")) return true;
     return id &&
            (!strcmp(id, "deepseek-v4-flash") ||
             !strcmp(id, "deepseek-v4.1-flash") ||
@@ -11329,6 +11347,25 @@ static int kv_cache_chat_anchor_pos(const kv_disk_cache *kc,
     return ds4_kvstore_chat_anchor_pos(kc, prompt, user_token_id, assistant_token_id);
 }
 
+/* The cold-checkpoint anchor of a prompt for the loaded model.  Qwen renders
+ * ChatML: a role is text after <|im_start|>, and the engine has no user or
+ * assistant token.  Find its turns by the marker sequences, tokenized as the
+ * prompt is. */
+static int kv_cache_engine_chat_anchor_pos(server *s, const ds4_tokens *prompt) {
+    if (!ds4_engine_is_qwen4(s->engine)) {
+        return kv_cache_chat_anchor_pos(&s->kv, prompt,
+                                        ds4_token_user(s->engine),
+                                        ds4_token_assistant(s->engine));
+    }
+    ds4_tokens user = {0}, assistant = {0};
+    ds4_tokenize_rendered_chat(s->engine, "<|im_start|>user", &user);
+    ds4_tokenize_rendered_chat(s->engine, "<|im_start|>assistant", &assistant);
+    const int pos = ds4_kvstore_chat_anchor_pos_seq(&s->kv, prompt, &user, &assistant);
+    ds4_tokens_free(&user);
+    ds4_tokens_free(&assistant);
+    return pos;
+}
+
 
 static int kv_cache_continued_store_target(const kv_disk_cache *kc, int live_tokens) {
     return ds4_kvstore_continued_store_target(kc, live_tokens);
@@ -13904,9 +13941,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         s->kv.opt.cold_max_tokens > 0 &&
         prompt_for_sync->len <= s->kv.opt.cold_max_tokens)
     {
-        const int anchor = kv_cache_chat_anchor_pos(&s->kv, prompt_for_sync,
-                                                    ds4_token_user(s->engine),
-                                                    ds4_token_assistant(s->engine));
+        const int anchor = kv_cache_engine_chat_anchor_pos(s, prompt_for_sync);
         cold_store_len = anchor >= s->kv.opt.min_tokens ?
                          anchor : kv_cache_store_len(&s->kv, prompt_for_sync->len);
     }
@@ -15352,15 +15387,15 @@ static bool send_model(server *s, int fd, const char *id) {
 static bool send_models(server *s, int fd) {
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
-    if (ds4_engine_is_deepseek41(s->engine)) {
+    if (ds4_engine_is_deepseek41(s->engine) && !server_model_id_override) {
         append_model_json(&b, s, server_model_id_from_engine(s->engine));
-    } else if (ds4_engine_is_qwen4(s->engine)) {
+    } else if (ds4_engine_is_qwen4(s->engine) && !server_model_id_override) {
         append_model_json(&b, s, "qwen3.8-flash-next");
         buf_putc(&b, ',');
         append_model_json(&b, s, "qwen3.8-flash-next-chat");
         buf_putc(&b, ',');
         append_model_json(&b, s, "qwen3.8-flash-next-reasoner");
-    } else if (ds4_engine_is_glm_dsa(s->engine)) {
+    } else if (ds4_engine_is_glm_dsa(s->engine) || server_model_id_override) {
         const char *base = server_model_id_from_engine(s->engine);
         char variant[64];
         append_model_json(&b, s, base);
@@ -15955,6 +15990,13 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.power_percent = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
             if (c.engine.power_percent < 1 || c.engine.power_percent > 100) {
                 server_log(DS4_LOG_DEFAULT, "ds4-server: --power must be between 1 and 100");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--model-id")) {
+            server_model_id_override = need_arg(&i, argc, argv, arg);
+            size_t n = strlen(server_model_id_override);
+            if (n == 0 || n > 48) {
+                server_log(DS4_LOG_DEFAULT, "ds4-server: --model-id must be 1 to 48 characters");
                 exit(2);
             }
         } else if (!strcmp(arg, "--dir-steering-file")) {
@@ -18429,6 +18471,15 @@ static void test_model_alias_thinking_controls(void) {
     TEST_ASSERT(model_alias_disables_thinking("glm-5.3-flash-chat"));
     TEST_ASSERT(model_alias_disables_thinking("zai/glm-5.3-flash-chat"));
     TEST_ASSERT(model_alias_enables_thinking("glm-5.3-flash-reasoner"));
+    server_model_id_override = "qwen3.8-flash-next-ab";
+    TEST_ASSERT(server_model_alias_known("qwen3.8-flash-next-ab"));
+    TEST_ASSERT(server_model_alias_known("qwen3.8-flash-next-ab-reasoner"));
+    TEST_ASSERT(!server_model_alias_known("qwen3.8-flash-next-abx"));
+    TEST_ASSERT(model_alias_disables_thinking("qwen3.8-flash-next-ab-chat"));
+    TEST_ASSERT(model_alias_enables_thinking("qwen3.8-flash-next-ab-reasoner"));
+    TEST_ASSERT(!model_alias_disables_thinking("qwen3.8-flash-next-ab"));
+    TEST_ASSERT(!strcmp(server_model_id_from_engine(NULL), "qwen3.8-flash-next-ab"));
+    server_model_id_override = NULL;
     TEST_ASSERT(model_alias_enables_thinking("zai/glm-5.3-flash-reasoner"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash-chat"));
@@ -21880,6 +21931,49 @@ static void test_kv_cache_chat_anchor_ignores_multiturn_tail(void) {
     ds4_tokens_free(&prompt);
 }
 
+/* ChatML: the role is a token sequence that starts with a shared token. */
+static void test_kv_cache_chat_anchor_matches_marker_sequences(void) {
+    enum { IM_START = 9000, USER = 9001, ASSISTANT = 9002, SYSTEM = 9003 };
+    kv_disk_cache kc = {0};
+    kc.opt = kv_cache_default_options();
+    kc.opt.min_tokens = 2;
+
+    ds4_tokens user = {0}, assistant = {0}, empty = {0}, prompt = {0};
+    ds4_tokens_push(&user, IM_START);
+    ds4_tokens_push(&user, USER);
+    ds4_tokens_push(&assistant, IM_START);
+    ds4_tokens_push(&assistant, ASSISTANT);
+
+    ds4_tokens_push(&prompt, IM_START);
+    ds4_tokens_push(&prompt, SYSTEM);
+    ds4_tokens_push(&prompt, USER);      /* the word, not a turn */
+    ds4_tokens_push(&prompt, IM_START);  /* scaffolding user turn */
+    ds4_tokens_push(&prompt, USER);
+    ds4_tokens_push(&prompt, 1);
+    ds4_tokens_push(&prompt, IM_START);  /* the task starts here */
+    ds4_tokens_push(&prompt, USER);
+    ds4_tokens_push(&prompt, 2);
+    ds4_tokens_push(&prompt, IM_START);  /* stop scanning here */
+    ds4_tokens_push(&prompt, ASSISTANT);
+    ds4_tokens_push(&prompt, IM_START);  /* later turn: not a cold anchor */
+    ds4_tokens_push(&prompt, USER);
+    TEST_ASSERT(ds4_kvstore_chat_anchor_pos_seq(&kc, &prompt, &user, &assistant) == 6);
+
+    kc.opt.min_tokens = 7;
+    TEST_ASSERT(ds4_kvstore_chat_anchor_pos_seq(&kc, &prompt, &user, &assistant) == -1);
+    kc.opt.min_tokens = 2;
+    TEST_ASSERT(ds4_kvstore_chat_anchor_pos_seq(&kc, &prompt, &empty, &assistant) == -1);
+    TEST_ASSERT(ds4_kvstore_chat_anchor_pos_seq(&kc, &prompt, &user, &empty) == -1);
+
+    /* A marker cut off by the end of the prompt does not match. */
+    prompt.len = 7;
+    TEST_ASSERT(ds4_kvstore_chat_anchor_pos_seq(&kc, &prompt, &user, &assistant) == 3);
+
+    ds4_tokens_free(&user);
+    ds4_tokens_free(&assistant);
+    ds4_tokens_free(&prompt);
+}
+
 static void test_kv_cache_continued_uses_aligned_frontiers(void) {
     kv_disk_cache kc = {0};
     kc.enabled = true;
@@ -23437,6 +23531,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_store_len_uses_configured_boundary();
     test_kv_cache_chat_anchor_uses_last_user_before_assistant();
     test_kv_cache_chat_anchor_ignores_multiturn_tail();
+    test_kv_cache_chat_anchor_matches_marker_sequences();
     test_kv_cache_continued_uses_aligned_frontiers();
     test_kv_cache_cold_store_suppresses_duplicate_continued_boundary();
     test_kv_cache_file_size_must_fit_budget();
