@@ -83,6 +83,11 @@ typedef struct {
 void ds4_metrics_kv_chunk_load_done(const char *status,
                                     const ds4_metrics_kv_chunk_load *load);
 
+/* A load of a conversation, classified against the end of its last save:
+ * "new", "end", "shallow" or "miss" (see kvchunk_return_result in
+ * ds4_server.c).  The result is the only label: no conversation id. */
+void ds4_metrics_kv_chunk_return(const char *result);
+
 /* The index totals after each store call that can change them (open, save,
  * load).  The caller samples them under the store's lock, so a scrape never
  * waits for a save to finish. */

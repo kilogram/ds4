@@ -80,6 +80,7 @@ int main(void) {
     CHECK(strstr(text, "ds4_kv_chunk_save_seconds_total{") == NULL);
     CHECK(strstr(text, "ds4_kv_chunk_saves_total{") == NULL);
     CHECK(strstr(text, "ds4_kv_chunk_loads_total{") == NULL);
+    CHECK(strstr(text, "ds4_kv_chunk_returns_total{") == NULL);
     free(text);
 
     /* Render with no server-state gauges: context series omitted. */
@@ -107,6 +108,10 @@ int main(void) {
         ds4_metrics_kv_chunk_load_done("hit", &hit2);
         ds4_metrics_kv_chunk_load_done("failed", &failed);
     }
+    ds4_metrics_kv_chunk_return("new");
+    ds4_metrics_kv_chunk_return("end");
+    ds4_metrics_kv_chunk_return("end");
+    ds4_metrics_kv_chunk_return("shallow");
     ds4_metrics_kv_chunk_store_size(10, 20, 3);
     ds4_metrics_kv_chunk_store_size(6000000000ull, 500, 4); /* gauges keep the last */
     text = ds4_metrics_render(-1, 0, NULL);
@@ -129,6 +134,10 @@ int main(void) {
         check_has(text, "ds4_kv_chunk_loads_total{status=\"hit\"} 2\n");
         check_has(text, "ds4_kv_chunk_loads_total{status=\"miss\"} 1\n");
         check_has(text, "ds4_kv_chunk_loads_total{status=\"failed\"} 1\n");
+        check_has(text, "# TYPE ds4_kv_chunk_returns_total counter\n");
+        check_has(text, "ds4_kv_chunk_returns_total{result=\"new\"} 1\n");
+        check_has(text, "ds4_kv_chunk_returns_total{result=\"end\"} 2\n");
+        check_has(text, "ds4_kv_chunk_returns_total{result=\"shallow\"} 1\n");
         check_has(text, "# TYPE ds4_kv_chunk_restored_tokens_total counter\n");
         check_has(text, "ds4_kv_chunk_restored_tokens_total 9000\n");
         check_has(text, "# TYPE ds4_kv_chunk_prefilled_tokens_total counter\n");

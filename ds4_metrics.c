@@ -54,6 +54,7 @@ typedef struct {
     uint64_t kvchunk_reclaimed_files_total;
     metrics_reason kvchunk_save_time[DS4_METRICS_REASONS_MAX];  /* by trigger, failed saves too */
     metrics_reason kvchunk_loads[DS4_METRICS_REASONS_MAX];  /* by status */
+    metrics_reason kvchunk_returns[DS4_METRICS_REASONS_MAX];  /* by result */
     uint64_t kvchunk_restored_tokens_total;
     uint64_t kvchunk_replayed_tokens_total;
     uint64_t kvchunk_prefilled_tokens_total;
@@ -210,6 +211,12 @@ void ds4_metrics_kv_chunk_load_done(const char *status,
     g_server_metrics.kvchunk_replayed_tokens_total += load->replayed_tokens;
     g_server_metrics.kvchunk_prefilled_tokens_total += load->prefilled_tokens;
     g_server_metrics.kvchunk_load_seconds_total += load->seconds;
+    pthread_mutex_unlock(&g_server_metrics.mu);
+}
+
+void ds4_metrics_kv_chunk_return(const char *result) {
+    pthread_mutex_lock(&g_server_metrics.mu);
+    metrics_reason_add(g_server_metrics.kvchunk_returns, result);
     pthread_mutex_unlock(&g_server_metrics.mu);
 }
 
@@ -412,6 +419,14 @@ char *ds4_metrics_render(int ctx_limit_tokens,
         mbuf_printf(&b, "ds4_kv_chunk_loads_total{status=\"%s\"} %llu\n",
                     snap.kvchunk_loads[i].name,
                     (unsigned long long)snap.kvchunk_loads[i].count);
+    }
+    mbuf_puts(&b, "# HELP ds4_kv_chunk_returns_total KV chunk store loads of a conversation against its last save end, by result: new, end, shallow, miss\n"
+                  "# TYPE ds4_kv_chunk_returns_total counter\n");
+    for (int i = 0; i < DS4_METRICS_REASONS_MAX; i++) {
+        if (!snap.kvchunk_returns[i].name[0]) break;
+        mbuf_printf(&b, "ds4_kv_chunk_returns_total{result=\"%s\"} %llu\n",
+                    snap.kvchunk_returns[i].name,
+                    (unsigned long long)snap.kvchunk_returns[i].count);
     }
     mbuf_puts(&b, "# HELP ds4_kv_chunk_restored_tokens_total Tokens whose state a KV chunk store hit restored (head_end)\n"
                   "# TYPE ds4_kv_chunk_restored_tokens_total counter\n");

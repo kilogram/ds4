@@ -671,6 +671,7 @@ Decisions in the metrics:
    | `ds4_kv_chunk_reclaimed_files_total` | counter | | files the reclaim deleted |
    | `ds4_kv_chunk_save_seconds_total` | counter | `trigger` | save time, failed saves included |
    | `ds4_kv_chunk_loads_total` | counter | `status`: hit, miss, failed | loads |
+   | `ds4_kv_chunk_returns_total` | counter | `result`: new, end, shallow, miss | loads of a conversation against the end of its last save |
    | `ds4_kv_chunk_restored_tokens_total` | counter | | `head_end` of each hit: tokens the loaded state covers |
    | `ds4_kv_chunk_replayed_tokens_total` | counter | | `n_tokens - head_end` of each hit |
    | `ds4_kv_chunk_prefilled_tokens_total` | counter | | prompt tokens minus `head_end` of each load, hit or miss |
@@ -678,7 +679,7 @@ Decisions in the metrics:
    | `ds4_kv_chunk_store_bytes` | gauge | `file`: chunk, head | bytes counted against the budgets |
    | `ds4_kv_chunk_store_entries` | gauge | | chunk files in the index |
 
-   With every label value seen, that is 24 series.
+   With every label value seen, that is 28 series.
 2. The tokens a hit loads from disk have no new series. They are
    `ds4_reused_tokens_by_source_total{source="disk-chunk"}`, which
    counts at prompt completion. A request that fails in prefill after a
@@ -701,6 +702,25 @@ Decisions in the metrics:
    counts the whole prompt. A request that fails in prefill after the
    load still counts. The server feeds it at the load, from the
    request prompt on a miss and from the loaded prompt on a hit.
+
+8. The load, saved and live-miss log lines carry `conv=` and `sys=`.
+   `sys` names the system part of the prompt: the tokens before the system
+   end. `conv` names the conversation: the tokens before the first
+   assistant marker that follows the first user marker. An id is the first
+   12 hex characters of SHA-256 over a salt and the SHA-256 of those token
+   ids. The salt is 32 random bytes made at each start, held in memory
+   and never logged, so an id names a conversation within one run only. A
+   prompt with no such boundary, and a raw completion, print `-`.
+9. A table of 1024 entries keeps the `end=` of the last save of each
+   `conv`. It is in memory, replaces the least recently used entry, and is
+   guarded by `kv_mu` like the saves and loads it serves. Each load line
+   prints `last=` from it, 0 if the conversation is not in it. The load
+   counts `ds4_kv_chunk_returns_total`: `new` when the conversation is not
+   in the table, `end` when `head_end` reaches `last`, `shallow` when it
+   restores less, and `miss` when it restores nothing. A failed load has
+   `head_end` 0. No id is a label value.
+10. The slot keeps the ids of the session it holds. A request replaces them
+   after the evict save, so an evict save logs the evicted session's ids.
 
 Found in the metrics:
 
